@@ -27,6 +27,7 @@ from experiments.robotwin.result_utils import valid_phase_result  # noqa: E402
 from experiments.robotwin.upstream import (  # noqa: E402
     build_eval_command,
     normalize_phase_result,
+    prepare_phase_root,
     optional_text,
     validate_robotwin_root,
 )
@@ -144,7 +145,7 @@ def main(cfg: DictConfig) -> None:
                             continue
 
                         phase_root = output_dir / task_name / "upstream" / phase
-                        phase_root.mkdir(parents=True, exist_ok=True)
+                        prepare_phase_root(robotwin_root, phase_root)
                         previous = {
                             path.resolve() for path in phase_root.rglob("_result.txt")
                         }

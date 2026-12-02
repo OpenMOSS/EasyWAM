@@ -15,13 +15,13 @@ git -C third_party/RoboTwin submodule update --init --recursive
 使用 Python 3.10，并安装 EasyWAM 尚未提供的评测依赖：
 
 ```bash
-pip install scipy==1.10.1 transforms3d==0.4.2 sapien==3.0.0b1 \
+python -m pip install setuptools==80.9.0 scipy==1.10.1 transforms3d==0.4.2 sapien==3.0.0b1 \
   mplib==0.2.1 gymnasium==0.29.1 trimesh==4.4.3 open3d==0.18.0 \
+  toppra==0.6.10 pybind11==2.13.6 "setuptools-scm>=6.2" wheel ninja \
   "pydantic>=2.5" "websockets>=14.0" "msgpack>=1.0.8" "msgpack-numpy>=0.4.8"
 
-git clone https://github.com/NVlabs/curobo.git third_party/RoboTwin/envs/curobo
-git -C third_party/RoboTwin/envs/curobo checkout 78fd485fa82d9b9a063fb4985e371814587e666a
-pip install --no-build-isolation -e third_party/RoboTwin/envs/curobo
+pip install --no-build-isolation \
+  "nvidia-curobo @ git+https://github.com/NVlabs/curobo.git@v0.7.8" warp-lang==1.12.0
 ```
 
 RoboTwin 使用 Vulkan 渲染，并通过系统 `ffmpeg` 命令保存评测视频。在 Ubuntu 上安装：

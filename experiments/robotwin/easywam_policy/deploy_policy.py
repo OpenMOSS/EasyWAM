@@ -225,7 +225,7 @@ class WorldActionRobotWinPolicy:
         prompt_cache_size: int = 40,
     ) -> None:
         model_cfg_copy = OmegaConf.create(OmegaConf.to_container(model_cfg, resolve=True))
-        model_cfg_copy.load_text_encoder = True
+        model_cfg_copy.backbone.load_text_encoder = True
 
         self.model = instantiate(model_cfg_copy, model_dtype=model_dtype, device=device)
         self.model = configure_model_execution(

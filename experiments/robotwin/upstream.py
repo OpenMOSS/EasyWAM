@@ -89,6 +89,20 @@ def build_eval_command(
     return command
 
 
+def prepare_phase_root(robotwin_root: Path, phase_root: Path) -> None:
+    """Expose RoboTwin's relative assets while keeping output local to this phase."""
+    assets = (robotwin_root / "assets").resolve()
+    if not assets.is_dir():
+        raise FileNotFoundError(f"RoboTwin assets directory not found: {assets}")
+    phase_root.mkdir(parents=True, exist_ok=True)
+    asset_link = phase_root / "assets"
+    try:
+        asset_link.symlink_to(assets, target_is_directory=True)
+    except FileExistsError:
+        if not asset_link.is_symlink() or asset_link.resolve() != assets:
+            raise FileExistsError(f"Expected {asset_link} to link to {assets}") from None
+
+
 def normalize_phase_result(
     phase_root: Path,
     *,

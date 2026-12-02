@@ -148,6 +148,7 @@ def main(cfg: DictConfig) -> None:
     from experiments.robotwin.upstream import (
         build_eval_command,
         normalize_phase_result,
+        prepare_phase_root,
         optional_text,
         validate_robotwin_root,
     )
@@ -173,7 +174,7 @@ def main(cfg: DictConfig) -> None:
     task_config = str(cfg.EVALUATION.task_config)
     phase = "random" if task_config == "demo_randomized" else "clean"
     phase_root = run_output / task_name / "upstream" / phase
-    phase_root.mkdir(parents=True, exist_ok=True)
+    prepare_phase_root(robotwin_root, phase_root)
     previous = {path.resolve() for path in phase_root.rglob("_result.txt")}
     log_dir = run_output / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
