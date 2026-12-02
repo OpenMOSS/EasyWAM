@@ -21,6 +21,7 @@ apex/
 .codex/
 .claude/
 .sii/
+AGENTS.md
 
 # Data types
 *.jit
