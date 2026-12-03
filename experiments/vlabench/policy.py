@@ -1,9 +1,17 @@
-"""EasyWAM-side model runtime using the existing processor and inference batcher."""
+"""Run a model server in the EasyWAM environment; no VLABench imports here."""
 from __future__ import annotations
 
-import threading
-from collections import deque
+import argparse
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+for path in (ROOT, ROOT / "src"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+
+import threading
 
 import numpy as np
 import torch
@@ -14,7 +22,7 @@ from data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from experiments.batched_inference import DynamicInferenceBatcher
 from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 from utils.pytorch_utils import mixed_precision_to_dtype, set_global_seed
-from experiments.vlabench.contract import image_tensor
+from experiments.vlabench.vlabench_utils import image_tensor
 
 
 class PolicySession:
@@ -25,14 +33,10 @@ class PolicySession:
         self.replan_steps = int(replan_steps)
         self._lock = threading.Lock()
         self.seed = seed
-        self._actions = deque()
-        self._instruction = None
         self._chunk_index = 0
 
     def reset(self, seed=None):
         with self._lock:
-            self._actions.clear()
-            self._instruction = None
             self._chunk_index = 0
             if seed is not None:
                 self.seed = int(seed)
@@ -42,17 +46,12 @@ class PolicySession:
             instruction = payload["instruction"]
             if not isinstance(instruction, str) or not instruction.strip():
                 raise ValueError("Expected a nonempty instruction")
-            if self._instruction != instruction:
-                self._actions.clear()
-                self._instruction = instruction
-            if not self._actions:
-                seed = None if self.seed is None else self.seed + self._chunk_index
-                actions = np.asarray(self.predict_chunk(payload, seed), dtype=np.float32)
-                if actions.ndim != 2 or actions.shape[1] != 10 or not len(actions) or not np.isfinite(actions).all():
-                    raise ValueError("Model must return finite [horizon,10] actions")
-                self._actions.extend(actions[:self.replan_steps].copy())
-                self._chunk_index += 1
-            return self._actions.popleft()
+            seed = None if self.seed is None else self.seed + self._chunk_index
+            actions = np.asarray(self.predict_chunk(payload, seed), dtype=np.float32)
+            if actions.ndim != 2 or actions.shape[1] != 10 or not len(actions) or not np.isfinite(actions).all():
+                raise ValueError("Model must return finite [horizon,10] actions")
+            self._chunk_index += 1
+            return actions[:self.replan_steps]
 
     def close(self):
         self.reset()
@@ -116,3 +115,24 @@ class VLABenchRuntime:
 
     def close(self):
         self.batcher.close()
+
+
+def main():
+    from omegaconf import OmegaConf
+    from experiments.vlabench.vlabench_utils import create_server
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, required=True)
+    args = parser.parse_args()
+    runtime = VLABenchRuntime(OmegaConf.load(args.config))
+    try:
+        with create_server(runtime.new_session, host=args.host, port=args.port) as server:
+            server.serve_forever()
+    finally:
+        runtime.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -10,11 +10,13 @@
 | --- | --- | --- |
 | VLABench | 官方固定 track 1/2/3/4/6 | [准备与评测](vlabench_zh.md) |
 | LIBERO | 标准四 suite 评测 | [准备与评测](libero_zh.md) |
-| LIBERO-Pro | 官方五维泛化评测 | [准备与评测](libero_pro_zh.md) |
+| LIBERO-Pro | 官方已发布的四类泛化测评 | [准备与评测](libero_pro_zh.md) |
 | LIBERO-Plus | 使用 LIBERO checkpoint 的鲁棒性评测 | [准备与评测](libero_plus_zh.md) |
 | RoboTwin | Clean 与 randomized 评测 | [准备与评测](robotwin_zh.md) |
 | RoboDojo | 官方 42-task 仿真评测 | [准备与评测](robodojo_zh.md) |
 | RoboCasa365 | 官方 50-task Human300 评测 | [准备与评测](robocasa_zh.md) |
+
+每个 benchmark 目录都包含 manager、worker、基准工具和 `result_utils.py`。各自需要的模型服务和独立仿真入口放在对应目录下。LIBERO 系列共用的仿真和 rollout 放在 `experiments/libero/`。
 
 ## 并发配置
 

@@ -60,3 +60,5 @@ python experiments/vlabench/run_vlabench_manager.py \
 结果写入指定输出目录，包括 `manifest.json`、`tasks.json`、逐 episode JSON、日志、`summary.json` 和 `summary.csv`。SR、PS、IS 分别为成功率、进度分数和意图分数；先按任务平均，再按 track 平均，最后对 track 做宏平均。覆盖不完整时正式指标为 null，同时提供部分指标和覆盖数。
 
 使用相同 `EVALUATION.output_dir` 可续评并跳过完整结果；权重、统计或评测配置改变时应使用新目录。仿真或通信失败最多尝试两次；`EVALUATION.video_mode=failures` 或 `all` 可保存 rollout 视频。
+
+仿真只在动作块用完或指令变化时渲染并发送模型所需的三路 RGB。录制视频时也会采集第四路 RGB。原生 IK 和每个动作的一步仿真照常执行。

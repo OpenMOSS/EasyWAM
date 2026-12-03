@@ -15,13 +15,8 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
-  robotwin_root: third_party/RoboTwin
-  eval_script: scripts/eval_policy_xpolicylab.py
-  policy_name: easywam_policy
-  env_cfg_type: arx_x5
-  action_type: joint
+  robotwin_runtime: third_party/roboscope-runtime/robotwin
   task_name: null
-  instruction_type: null
   eval_num_episodes: 100
   output_dir: ./evaluate_results/robotwin/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
 
@@ -46,6 +41,7 @@ EVALUATION:
   device: cuda
 
 MULTIRUN:
+  create_only: false
   task_configs: [demo_clean, demo_randomized]
   num_gpus: 8
   gpu_ids: null

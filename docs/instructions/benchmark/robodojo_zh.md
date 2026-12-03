@@ -2,7 +2,7 @@
 
 [English](robodojo.md) | [Benchmark 索引](README_zh.md) | [数据与训练指南](../data/robodojo_zh.md) | [返回项目 README](../../../README_zh.md)
 
-评测器运行 RoboDojo 官方 42 个仿真任务及种子 0、1、2。12 个泛化任务每个种子分别评测标准和 `_random` 配置各 25 局；其他任务每个种子评测 50 局。
+RoboDojo 使用 固定的评测布局。标准和随机变体分别汇总，每任务包含 25 或 50 个 episode。
 
 ## 安装
 
@@ -17,7 +17,7 @@ git -C third_party/RoboDojo submodule update --init --recursive
 (cd third_party/RoboDojo && bash scripts/robodojo.sh doctor)
 ```
 
-在 EasyWAM Python 环境启动 manager。仿真客户端默认使用单独的 `RoboDojo` conda 环境。首次运行时，manager 会将轻量的 `easywam_policy` 客户端适配文件复制到 RoboDojo checkout；若目标已有不同内容，则报错而不覆盖。
+在 EasyWAM Python 环境启动 manager。仿真客户端默认使用单独的 `RoboDojo` conda 环境。仿真直接从 EasyWAM 项目目录加载策略适配器。
 
 ## 评测
 
@@ -34,7 +34,7 @@ python experiments/robodojo/run_robodojo_manager.py \
 
 ```bash
 python experiments/robodojo/run_robodojo_manager.py \
-  EVALUATION.task_name=cover_blocks 'EVALUATION.seeds=[0]' \
+  EVALUATION.task_name=cover_blocks \
   MULTIRUN.create_only=true
 ```
 
@@ -56,8 +56,9 @@ python experiments/robodojo/run_robodojo_manager.py \
 ```bash
 python experiments/robodojo/run_robodojo_manager.py \
   task=robodojo_easywam_mot_wan22 ckpt=<path/to/checkpoint.pt> \
-  EVALUATION.task_name=cover_blocks 'EVALUATION.seeds=[0]' \
+  EVALUATION.task_name=cover_blocks \
   EVALUATION.eval_num_episodes=1 MULTIRUN.num_gpus=1
 ```
 
-官方 `_result.json` 和三相机视频保存在 `third_party/RoboDojo/eval_result/RoboDojo/`；EasyWAM 的日志、实际配置、`summary.json` 与 `summary.csv` 保存在 `evaluate_results/robodojo/<task>/<timestamp>/`。汇总中的 `success_rate` 和 `score` 使用与官方报告一致的百分比（0–100）。完整正式测评还会更新 RoboDojo 的 `_summary.md`。复用 `EVALUATION.output_dir=<existing-directory>` 可以续评，EasyWAM 会跳过该目录 `results/` 下已有有效归档的任务。只有当前 Python 环境已安装 RoboDojo 和 Isaac Sim 时才设置 `EVALUATION.sim_env=null`。
+
+评测按 `arx_x5` 与 `arx_x5_randomized` 两个 suite 运行，固定使用 seed 1。每个布局独立记录步数、成功和得分。默认关闭视频，`EVALUATION.save_video=true` 可开启。

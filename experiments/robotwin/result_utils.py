@@ -3,79 +3,28 @@
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 
 from experiments.result_io import write_json_atomic
 
 PHASES = ("clean", "random")
 
 
-def _parse_success_rate(lines: list[str]) -> float:
-    for line in reversed(lines):
-        try:
-            value = float(line.strip())
-        except ValueError:
-            continue
-        if not 0.0 <= value <= 1.0:
-            raise ValueError(f"Success rate is outside [0, 1]: {value}")
-        return value
-    raise ValueError("No success rate found.")
+def summarize_results(output_dir, tasks, selected, episodes):
+    from experiments.result_io import read_episode
 
+    grouped = {}
+    for job in episodes:
+        key = (job["task_name"], job["phase"])
+        grouped.setdefault(key, []).append(read_episode(output_dir, job))
 
-def _read_phase_rate(output_dir: Path, task: str, phase: str, episodes: int) -> float | None:
-    path = output_dir / task / f"_result_{phase}.txt"
-    try:
-        with path.open(encoding="utf-8") as handle:
-            if handle.readline().strip() != f"Episodes: {episodes}":
-                return None
-            return _parse_success_rate(handle.readlines())
-    except (OSError, ValueError):
+    def rate(task, phase):
+        records = grouped.get((task, phase))
+        if records and all(record is not None for record in records):
+            return sum(record["success"] for record in records) / len(records)
         return None
 
-
-def valid_phase_result(output_dir: Path, task: str, phase: str, episodes: int) -> bool:
-    return _read_phase_rate(output_dir, task, phase, episodes) is not None
-
-
-def task_is_complete(
-    output_dir: Path, task: str, episodes: int, *, phases: tuple[str, ...] = PHASES,
-) -> bool:
-    return all(valid_phase_result(output_dir, task, phase, episodes) for phase in phases)
-
-
-def normalize_phase_result(
-    phase_root: Path,
-    *,
-    previous_results: set[Path],
-    canonical_result: Path,
-    episodes: int,
-) -> Path:
-    results = {path.resolve() for path in phase_root.rglob("_result.txt")}
-    created = results - previous_results
-    if len(created) != 1:
-        raise RuntimeError(
-            f"Expected exactly one new RoboTwin result under {phase_root}, found {len(created)}."
-        )
-    result = created.pop()
-    source = result.read_text(encoding="utf-8")
-    _parse_success_rate(source.splitlines())
-    canonical_result.parent.mkdir(parents=True, exist_ok=True)
-    temporary = canonical_result.with_suffix(".tmp")
-    temporary.write_text(f"Episodes: {episodes}\n{source}", encoding="utf-8")
-    temporary.replace(canonical_result)
-    return result
-
-
-def summarize_results(
-    output_dir: Path, tasks: list[str], episodes: int, *, phases: tuple[str, ...] = PHASES,
-) -> None:
-    rows = []
-    for task in tasks:
-        clean, random = (
-            _read_phase_rate(output_dir, task, phase, episodes) if phase in phases else None
-            for phase in PHASES
-        )
-        rows.append((task, clean, random))
+    phases = {phase for phase, _ in selected}
+    rows = [(task, rate(task, "clean"), rate(task, "random")) for task in tasks]
     clean_scores = [row[1] for row in rows if row[1] is not None]
     random_scores = [row[2] for row in rows if row[2] is not None]
     clean_mean = sum(clean_scores) / len(clean_scores) if clean_scores else None

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import csv
+import json
+from contextlib import ExitStack
 import logging
 import os
 import sys
@@ -21,11 +22,13 @@ for path in (PROJECT_ROOT, SRC_ROOT):
 
 from libero.libero import benchmark
 
+from experiments.libero.libero_utils import get_libero_env
 from experiments.libero.rollout import (  # noqa: E402
     build_eval_runtime,
-    evaluate_task_with_runtime,
+    evaluate_task_episode,
+    open_task_environment,
 )
-from experiments.libero.result_utils import valid_result_path, write_json_atomic  # noqa: E402
+from experiments.result_io import read_episode, write_episode
 from experiments.local_policy import connect_policy, serve_local_policy
 from experiments.rollout_pool import RolloutDispatcher  # noqa: E402
 
@@ -50,42 +53,52 @@ def main(cfg: DictConfig) -> None:
         return
     base_runtime = build_eval_runtime(cfg, load_model=False)
     actor_count = int(os.environ["EASYWAM_ACTORS"])
-    worker_index = int(cfg.WORKER.get("worker_index", cfg.gpu_id))
 
     def actor_main(actor_index: int) -> None:
         benchmark_dict = benchmark.get_benchmark_dict()
         suites = {}
-        while True:
-            with dispatcher.job() as claimed:
-                if claimed is None:
-                    return
-                task_index, raw, endpoint = claimed
-                with connect_policy(endpoint) as policy:
-                    runtime = replace(base_runtime, model=policy)
-                    suite_name, task_id_text = next(csv.reader([raw]))
-                    suite_name = suite_name.strip()
-                    if not suite_name:
-                        raise ValueError(f"Invalid empty suite name in {task_path}.")
-                    task_id = int(task_id_text)
-                    destination = output_dir / suite_name / f"gpu{worker_index}_task{task_id}_results.json"
-                    if valid_result_path(output_dir, suite_name, task_id, int(cfg.EVALUATION.num_trials)) is not None:
+        task_key = None
+        with ExitStack() as environments:
+            while True:
+                with dispatcher.job() as claimed:
+                    if claimed is None:
+                        return
+                    task_index, raw, endpoint = claimed
+                    job = json.loads(raw)
+                    if read_episode(output_dir, job) is not None:
                         continue
-                    logging.info(
-                        "[Task %d/%d] Actor %d started %s:%d",
-                        task_index + 1, len(dispatcher.tasks), actor_index, suite_name, task_id,
-                    )
+                    suite_name = job["suite"]
+                    task_id = job["task_id"]
+                    if suite_name not in suites:
+                        suites[suite_name] = benchmark_dict[suite_name]()
+                    suite = suites[suite_name]
                     local_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
                     with open_dict(local_cfg):
                         local_cfg.EVALUATION.task_suite_name = suite_name
                         local_cfg.EVALUATION.task_id = task_id
-                    if suite_name not in suites:
-                        suites[suite_name] = benchmark_dict[suite_name]()
-                    result = evaluate_task_with_runtime(local_cfg, runtime, task_suite=suites[suite_name])
-                    write_json_atomic(destination, result)
+                        local_cfg.EVALUATION.max_steps = job["max_steps"]
+                    if task_key != (suite_name, task_id):
+                        environments.close()
+                        initial_states = suite.get_task_init_states(task_id)
+                        env, description = open_task_environment(local_cfg, suite.get_task(task_id), get_libero_env)
+                        environments.callback(env.close)
+                        task_key = (suite_name, task_id)
                     logging.info(
-                        "[Task %d/%d] Actor %d completed %s:%d: successes=%d/%d duration=%.2fs",
+                        "[Episode %d/%d] Actor %d started %s:%d:%d",
                         task_index + 1, len(dispatcher.tasks), actor_index, suite_name, task_id,
-                        result["successes"], result["total_episodes"], result["duration"],
+                        job["episode_id"],
+                    )
+                    with connect_policy(endpoint) as policy:
+                        runtime = replace(base_runtime, model=policy)
+                        result = evaluate_task_episode(
+                            local_cfg, runtime, initial_states=initial_states, episode_id=job["episode_id"],
+                            env=env, task_description=description,
+                        )
+                    write_episode(output_dir, job, result)
+                    logging.info(
+                        "[Episode %d/%d] %s:%d:%d %s after %d steps (%.2fs)",
+                        task_index + 1, len(dispatcher.tasks), suite_name, task_id, job["episode_id"],
+                        result["termination"], result["steps"], result["duration"],
                     )
 
     with ThreadPoolExecutor(max_workers=actor_count, thread_name_prefix="rollout") as executor:

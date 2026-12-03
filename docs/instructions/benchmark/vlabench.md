@@ -51,6 +51,8 @@ The task must match the trained architecture; choose one of the five existing `v
 
 Defaults use one GPU with one model process and two simulator actors, with inference batch 2. Adjust `MULTIRUN.num_gpus`, `MULTIRUN.gpu_ids`, `MULTIRUN.sim_envs_per_gpu`, and `MULTIRUN.inference_batch_size` as needed. For a single-task connectivity check, append `'EVALUATION.tracks=[track_2_cross_category]' 'EVALUATION.tasks=[insert_flower]' EVALUATION.num_trials=1` to the evaluation command. This still requires the real model and simulator and does not replace full evaluation.
 
+The simulator renders and sends the three policy RGB views when the action chunk is exhausted or the instruction changes. Video recording also captures the fourth RGB view. The native IK and one simulation step per action apply throughout.
+
 ## Evaluation scope and results
 
 Defaults select official fixed tracks 1/2/3/4/6, using the first 10 configurations uniformly for each task, totaling 500 episodes. The pinned revision provides only 10 configurations for track 2 / `insert_flower`. Following the official evaluator's precondition, insufficient configurations cause an error rather than truncation, repetition, or skipped tasks. Set `EVALUATION.num_trials=50` only for selections with sufficient configurations, and report evaluation counts when comparing scores. Custom track 5 requires `EVALUATION.tracks=[track_5_cross_task]` and `EVALUATION.custom_track_file`.

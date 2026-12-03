@@ -1,6 +1,7 @@
-"""Binary IPC for model inputs on a private Unix socket."""
+"""Local policy processes and binary transport for simulator observations."""
 from __future__ import annotations
 
+import math
 import os
 import pickle
 import signal
@@ -10,19 +11,17 @@ import struct
 from contextlib import contextmanager
 from pathlib import Path
 
-import torch
-
-from experiments.batched_inference import DynamicInferenceBatcher
+import numpy as np
 
 
-def _send(stream, value):
-    data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+def send(stream, value, *, encode=None):
+    data = pickle.dumps(value, protocol=4) if encode is None else encode(value)
     stream.write(struct.pack("!I", len(data)))
     stream.write(data)
     stream.flush()
 
 
-def _receive(stream):
+def receive(stream, *, decode=None):
     header = stream.read(4)
     if len(header) != 4:
         raise EOFError("Policy connection closed.")
@@ -30,27 +29,76 @@ def _receive(stream):
     data = stream.read(size)
     if len(data) != size:
         raise EOFError("Incomplete policy response.")
-    return pickle.loads(data)
+    return pickle.loads(data) if decode is None else decode(data)
+
+
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
+
+def _encode(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind not in "buif":
+            raise TypeError(f"Unsupported array dtype: {value.dtype}")
+        array = np.ascontiguousarray(value)
+        return {"__easywam_array__": True, "shape": list(array.shape),
+                "dtype": array.dtype.str, "data": array.tobytes()}
+    raise TypeError(f"Cannot encode {type(value).__name__}")
+
+
+def _decode(value):
+    if value.get("__easywam_array__") is not True:
+        return value
+    dtype = np.dtype(value["dtype"])
+    shape = value["shape"]
+    if (dtype.kind not in "buif" or not isinstance(shape, list) or len(shape) > 6
+            or any(type(n) is not int or n < 0 for n in shape)):
+        raise ValueError("Invalid array metadata")
+    if math.prod(shape) * dtype.itemsize != len(value["data"]):
+        raise ValueError("Array byte count does not match shape")
+    return np.frombuffer(value["data"], dtype=dtype).reshape(shape).copy()
+
+
+def pack(value) -> bytes:
+    import msgpack
+
+    data = msgpack.packb(value, default=_encode, use_bin_type=True)
+    if len(data) > MAX_MESSAGE_BYTES:
+        raise ValueError("RPC message too large")
+    return data
+
+
+def unpack(data):
+    import msgpack
+
+    if not isinstance(data, bytes) or len(data) > MAX_MESSAGE_BYTES:
+        raise ValueError("Expected a bounded binary RPC message")
+    return msgpack.unpackb(data, object_hook=_decode, raw=False)
 
 
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
-        _send(self.wfile, self.server.supports_frames)
+        import torch
+
+        from experiments.image_utils import rgb_to_tensor
+
+        send(self.wfile, self.server.supports_frames)
         while True:
             try:
-                operation, kwargs = _receive(self.rfile)
+                operation, kwargs = receive(self.rfile)
             except EOFError:
                 return
             try:
-                for key in ("input_image", "proprio"):
-                    if kwargs[key] is not None:
-                        kwargs[key] = torch.from_numpy(kwargs[key])
+                kwargs["input_image"] = rgb_to_tensor(kwargs.pop("input_rgb"))
+                if kwargs["proprio"] is not None:
+                    kwargs["proprio"] = torch.from_numpy(kwargs["proprio"])
                 value = self.server.batcher.submit(operation, **kwargs)
                 value["action"] = value["action"].detach().cpu().numpy()
             except Exception as error:
-                _send(self.wfile, (False, f"{type(error).__name__}: {error}"))
+                send(self.wfile, (False, f"{type(error).__name__}: {error}"))
             else:
-                _send(self.wfile, (True, value))
+                send(self.wfile, (True, value))
 
 
 class _Server(socketserver.ThreadingUnixStreamServer):
@@ -62,6 +110,8 @@ def _exit_on_terminate(_signum, _frame):
 
 
 def serve_local_policy(cfg, build_runtime):
+    from experiments.batched_inference import DynamicInferenceBatcher
+
     signal.signal(signal.SIGTERM, _exit_on_terminate)
     runtime = build_runtime(cfg)
     multi = cfg.MULTIRUN
@@ -81,14 +131,15 @@ def serve_local_policy(cfg, build_runtime):
 class RemotePolicy:
     def __init__(self, stream):
         self.stream = stream
-        self._eval_supports_num_video_frames = _receive(stream)
+        self._eval_supports_num_video_frames = receive(stream)
 
     def submit(self, operation, **kwargs):
-        for key in ("input_image", "proprio"):
-            if kwargs[key] is not None:
-                kwargs[key] = kwargs[key].detach().numpy()
-        _send(self.stream, (operation, kwargs))
-        success, value = _receive(self.stream)
+        import torch
+
+        if kwargs["proprio"] is not None:
+            kwargs["proprio"] = kwargs["proprio"].detach().numpy()
+        send(self.stream, (operation, kwargs))
+        success, value = receive(self.stream)
         if not success:
             raise RuntimeError(value)
         value["action"] = torch.from_numpy(value["action"])

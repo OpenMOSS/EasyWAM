@@ -19,7 +19,9 @@ EVALUATION:
   output_dir: ./evaluate_results/libero/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
 
   # Runtime behavior
-  num_steps_wait: 30
+  chunk_camera_rendering: true
+  env_seed: 7
+  num_steps_wait: 10
   replan_steps: 10
   binarize_gripper: true
   use_action_ensembler: false

@@ -1,10 +1,9 @@
-"""Persistent EasyWAM worker for an external RoboTwin checkout."""
+"""Persistent RoboTwin simulator workers with a separate model server."""
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -14,132 +13,119 @@ import hydra
 from omegaconf import DictConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+for path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
-from experiments.robotwin.robotwin_utils import (  # noqa: E402
-    _resolve_dataset_stats_path,
-    _resolve_path,
-    build_eval_command,
-    prepare_phase_root,
-    optional_text,
-    validate_robotwin_root,
-)
-from experiments.robotwin.result_utils import normalize_phase_result, valid_phase_result  # noqa: E402
-from experiments.rollout_pool import (
-    free_port,
-    RolloutDispatcher,
-    wait_for_server,
-)
-from experiments.robotwin.policy_server import policy_config, server_command
+from utils.config_resolvers import register_default_resolvers
+from experiments.result_io import read_episode, write_episode
+from experiments.robotwin.robotwin_utils import _resolve_dataset_stats_path, _resolve_path, load_runtime
+from experiments.rollout_pool import RolloutDispatcher
+
+register_default_resolvers()
+
+RECORD_MARKER = "ROBOSCOPE_ROBOTWIN_RECORD "
+DONE_MARKER = "ROBOSCOPE_ROBOTWIN_TASK_DONE "
 
 
-@hydra.main(
-    version_base="1.3",
-    config_path="../../configs",
-    config_name="benchmark/sim_robotwin.yaml",
-)
+def run_episode(process, job, endpoint, deploy, checkpoint, output, log):
+    task, suite = job["task_name"], job["task_config"]
+    spec = {
+        "env": {
+            "ROBOSCOPE_INFERENCE_SOCKET": endpoint,
+            "ROBOSCOPE_ROBOTWIN_TASK": task,
+            "ROBOTWIN_EPISODE_START": str(job["episode_id"]),
+            "ROBOTWIN_TEST_NUM": "1",
+            "ROBOTWIN_INSTRUCTION_SEED_LIMIT": "100",
+            "ROBOTWIN_SEED_CACHE_PATH": str(output / "seed-cache" / suite / f"{task}.pkl"),
+            "ROBOTWIN_VIDEO_ROOT": str(output / "native" / suite / task),
+        },
+        "args": [
+            "--config", str(deploy), "--policy_ckpt_path", str(checkpoint),
+            "--overrides", "--task_name", task, "--task_config", suite,
+            "--ckpt_setting", "easywam", "--seed", "0",
+            "--policy_name", "model2robotwin_interface",
+        ],
+    }
+    process.stdin.write(json.dumps(spec) + "\n")
+    process.stdin.flush()
+    rows = []
+    for line in process.stdout:
+        log.write(line)
+        log.flush()
+        if line.startswith(RECORD_MARKER):
+            rows.append(json.loads(line[len(RECORD_MARKER):]))
+        if line.startswith(DONE_MARKER):
+            if not json.loads(line[len(DONE_MARKER):])["ok"]:
+                break
+            if len(rows) != 1:
+                raise RuntimeError(f"Expected one RoboTwin record for {job}, got {len(rows)}.")
+            record = rows[0]
+            if record["episode_index"] != job["episode_id"] or record["seed"] != job["seed"]:
+                raise RuntimeError(f"Unexpected RoboTwin terminal record: {record}.")
+            success, steps = record["success"], record["steps"]
+            if type(success) is not bool or type(steps) is not int or not 0 <= steps <= job["max_steps"]:
+                raise RuntimeError(f"Invalid RoboTwin outcome: {record}.")
+            return {"success": success, "steps": steps, "duration": record["elapsed_s"],
+                    "termination": "success" if success else
+                    "horizon" if steps == job["max_steps"] else "simulator_done"}
+    raise RuntimeError(f"RoboTwin simulator stopped while evaluating {job}.")
+
+
+@hydra.main(version_base="1.3", config_path="../../configs", config_name="benchmark/sim_robotwin.yaml")
 def main(cfg: DictConfig) -> None:
-    task_file = cfg.WORKER.get("task_file")
-    if not task_file:
-        raise ValueError("WORKER.task_file is required.")
-    task_path = Path(str(task_file)).expanduser().resolve()
-    checkpoint = _resolve_path(str(cfg.ckpt), base=PROJECT_ROOT)
-    robotwin_root = validate_robotwin_root(
-        _resolve_path(str(cfg.EVALUATION.robotwin_root), base=PROJECT_ROOT),
-        str(cfg.EVALUATION.eval_script)
-    )
-    output_dir = Path(str(cfg.EVALUATION.output_dir)).expanduser().resolve()
-    log_dir = output_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    worker_index = int(cfg.WORKER.worker_index)
+    checkpoint = _resolve_path(str(cfg.ckpt))
     if os.environ.get("EASYWAM_POOL_ROLE") == "policy":
-        _serve(cfg, robotwin_root, checkpoint, output_dir, worker_index)
+        from experiments.robotwin.policy import serve
+        cfg.EVALUATION.dataset_stats_path = str(_resolve_dataset_stats_path(cfg, checkpoint))
+        serve(cfg)
         return
 
-    dispatcher = RolloutDispatcher(task_path)
-    if not dispatcher.tasks:
-        return
+    output = _resolve_path(str(cfg.EVALUATION.output_dir))
+    install_dir = _resolve_path(str(cfg.EVALUATION.robotwin_runtime))
+    root, runtime, _ = load_runtime(install_dir)
+    dispatcher = RolloutDispatcher(Path(str(cfg.WORKER.task_file)))
     actor_count = int(os.environ["EASYWAM_ACTORS"])
+    command = [
+        str(install_dir / runtime["benchmark_python"]), "-u",
+        str(Path(__file__).with_name("simulator.py")),
+        str(install_dir / runtime["launcher_path"]), "--script", str(root / "script/eval_policy.py"),
+    ]
+    environment = {
+        **os.environ, "ROBOTWIN_ACTION_TYPE": "qpos", "ROBOTWIN_DISABLE_VIDEO": "1",
+        "ROBOTWIN_OBS_STRIDE": str(cfg.EVALUATION.replan_steps),
+        "ROBOTWIN_EVAL_SESSION": "1", "ROBOTWIN_SEED_CACHE_ENABLED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
 
-    def actor_main():
-        while True:
-            with dispatcher.job() as claimed:
-                if claimed is None:
-                    return
-                _, raw, endpoint = claimed
-                job = json.loads(raw)
-                task_name, phase = job["task_name"], job["phase"]
-                episodes = int(cfg.EVALUATION.eval_num_episodes)
-                if valid_phase_result(output_dir, task_name, phase, episodes):
-                    continue
-                port = int(Path(endpoint).read_text())
-                phase_root = output_dir / task_name / "upstream" / phase
-                prepare_phase_root(robotwin_root, phase_root)
-                previous = {path.resolve() for path in phase_root.rglob("_result.txt")}
-                client_cmd = build_eval_command(
-                    robotwin_root=robotwin_root, eval_script=str(cfg.EVALUATION.eval_script),
-                    task_name=task_name,
-                    task_config=job["task_config"], policy_name=str(cfg.EVALUATION.policy_name),
-                    checkpoint_tag=checkpoint.stem, host="127.0.0.1", port=port,
-                    env_cfg_type=str(cfg.EVALUATION.env_cfg_type),
-                    action_type=str(cfg.EVALUATION.action_type), seed=int(cfg.seed),
-                    episodes=episodes, instruction_type=optional_text(cfg.EVALUATION.instruction_type),
-                )
-                log = log_dir / f"worker_{worker_index:03d}_{task_name}_{phase}.log"
-                with log.open("w", encoding="utf-8") as handle:
-                    subprocess.run(client_cmd, cwd=phase_root, stdout=handle,
-                                   stderr=subprocess.STDOUT, check=True)
-                counts = re.findall(r"Final success rate: (\d+)/(\d+)", log.read_text(encoding="utf-8"))
-                if len(counts) != 1 or int(counts[0][1]) != episodes:
-                    raise RuntimeError(f"RoboTwin did not complete {episodes} episodes; inspect {log}")
-                normalize_phase_result(
-                    phase_root, previous_results=previous,
-                    canonical_result=output_dir / task_name / f"_result_{phase}.txt",
-                    episodes=episodes,
-                )
-
-    with ThreadPoolExecutor(max_workers=actor_count, thread_name_prefix="rollout") as executor:
-        futures = [executor.submit(actor_main) for _ in range(actor_count)]
-        for future in futures:
-            future.result()
-
-
-def _serve(cfg, robotwin_root, checkpoint, output_dir, worker_index):
-    port = free_port()
-    dataset_stats = _resolve_dataset_stats_path(cfg, checkpoint)
-    server_config = policy_config(cfg, checkpoint, dataset_stats)
-    env = os.environ.copy()
-    env.setdefault("PYTHONUTF8", "1")
-    env["PYTHONUNBUFFERED"] = "1"
-    log_dir = output_dir / "logs"
-    server_log_path = log_dir / f"worker_{worker_index:03d}_server.log"
-    with server_log_path.open("a", encoding="utf-8") as server_log:
-        server_cmd = server_command(robotwin_root, port, server_config)
-        server = subprocess.Popen(
-            server_cmd,
-            cwd=PROJECT_ROOT,
-            env=env,
-            stdout=server_log,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            wait_for_server(server, port)
-            endpoint = Path(os.environ["EASYWAM_POLICY_ENDPOINT"])
-            temporary = endpoint.with_suffix(".tmp")
-            temporary.write_text(str(port), encoding="utf-8")
-            temporary.replace(endpoint)
-            endpoint.with_suffix(".ready").touch()
-            if server.wait():
-                raise RuntimeError(f"Policy server exited; inspect {server_log_path}")
-        finally:
-            if server.poll() is None:
-                server.terminate()
+    def actor_main(index):
+        deploy = install_dir / runtime["deploy_policy_path"]
+        log_path = output / "logs" / f"native_{cfg.gpu_id}_{os.getpid()}_{index:03d}.log"
+        with log_path.open("a", encoding="utf-8") as log:
+            with subprocess.Popen(
+                command, cwd=root, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, bufsize=1,
+            ) as process:
                 try:
-                    server.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
+                    while True:
+                        with dispatcher.job() as claimed:
+                            if claimed is None:
+                                return
+                            _, raw, endpoint = claimed
+                            job = json.loads(raw)
+                            if read_episode(output, job) is None:
+                                result = run_episode(process, job, endpoint, deploy, checkpoint, output, log)
+                                write_episode(output, job, result)
+                finally:
+                    process.stdin.close()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+    with ThreadPoolExecutor(max_workers=actor_count) as executor:
+        list(executor.map(actor_main, range(actor_count)))
 
 
 if __name__ == "__main__":

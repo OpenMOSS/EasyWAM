@@ -19,20 +19,24 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from experiments.libero_plus.libero_plus_utils import (  # noqa: E402
-    TaskSpec,
+    get_max_steps,
     load_libero_plus_catalog,
     select_tasks,
 )
-from experiments.libero_plus.result_utils import result_path, is_valid_result, summarize_results
-from experiments.render_backend import (  # noqa: E402
-    configure_mujoco_worker_env,
-)
-from experiments.result_io import write_jsonl
+from experiments.libero_plus.result_utils import result_path, summarize_results
 from experiments.rollout_pool import (
     build_pool_slots,
+    configure_osmesa_worker_env,
     evaluation_directory,
     resolve_gpu_ids,
     run_worker_pools,
+)
+from experiments.result_io import (
+    aggregate_episodes,
+    episode_jobs,
+    prepare_episodes,
+    read_episode,
+    write_jsonl,
 )
 
 
@@ -99,12 +103,6 @@ def _resolve_dataset_stats_path(cfg: DictConfig) -> Optional[Path]:
     return None
 
 
-def _pending_tasks(output_dir: Path, tasks: list[TaskSpec]) -> list[TaskSpec]:
-    completed = [task for task in tasks if is_valid_result(result_path(output_dir, task), task)]
-    completed_keys = {(task.suite, task.task_id) for task in completed}
-    return [task for task in tasks if (task.suite, task.task_id) not in completed_keys]
-
-
 def _run_workers(
     cfg: DictConfig,
     *,
@@ -112,7 +110,7 @@ def _run_workers(
     task_choice: str,
     checkpoint: Path,
     dataset_stats: Path,
-    pending: list[TaskSpec],
+    pending: list[dict],
 ) -> None:
     num_gpus = int(cfg.MULTIRUN.get("num_gpus", 1))
     gpu_ids = resolve_gpu_ids(
@@ -136,8 +134,8 @@ def _run_workers(
     log_dir.mkdir(parents=True, exist_ok=True)
     extra_overrides = _collect_worker_overrides()
     specs = []
-    shared_task_path = worker_dir / "pending_tasks.jsonl"
-    write_jsonl(shared_task_path, (task.to_dict() for task in pending), sort_keys=True)
+    shared_task_path = worker_dir / "pending_episodes.jsonl"
+    write_jsonl(shared_task_path, pending, sort_keys=True)
 
     for slot in slots:
         worker_index = slot.worker_index
@@ -165,7 +163,7 @@ def _run_workers(
         env.setdefault("TORCH_SHOW_CPP_STACKTRACES", "1")
         specs.append((command, PROJECT_ROOT, env))
     run_worker_pools(
-        specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir, configure_render=configure_mujoco_worker_env,
+        specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir, configure_render=configure_osmesa_worker_env,
     )
 
 
@@ -201,6 +199,21 @@ def main(cfg: DictConfig) -> None:
                     "dataset_stats.json was not found. Pass EVALUATION.dataset_stats_path explicitly."
                 )
 
+        groups = {
+            task: list(episode_jobs(task.to_dict(), 1, get_max_steps(task.suite, cfg.EVALUATION.get("max_steps")),
+                                    "roboscope-libero-plus"))
+            for task in tasks
+        }
+        jobs = prepare_episodes(output_dir, (job for group in groups.values() for job in group))
+
+        def summarize():
+            for task, group in groups.items():
+                aggregate_episodes(
+                    output_dir, group, result_path(output_dir, task),
+                    {**task.to_dict(), "task_suite": task.suite},
+                )
+            summarize_results(output_dir)
+
         write_jsonl(output_dir / "tasks.jsonl", (task.to_dict() for task in tasks), sort_keys=True)
         OmegaConf.save(config=cfg, f=str(output_dir / "manager_config.yaml"))
 
@@ -211,12 +224,11 @@ def main(cfg: DictConfig) -> None:
             print("create_only=true: validated installation and wrote task manifests.")
             return
 
-        pending = _pending_tasks(output_dir, tasks)
-        print(f"Completed tasks: {len(tasks) - len(pending)}; pending tasks: {len(pending)}")
+        pending = [job for job in jobs if read_episode(output_dir, job) is None]
+        print(f"Completed episodes: {len(jobs) - len(pending)}; pending episodes: {len(pending)}")
         if not pending:
-            summarize_results(output_dir)
+            summarize()
             return
-
         try:
             _run_workers(
                 cfg,
@@ -226,16 +238,13 @@ def main(cfg: DictConfig) -> None:
                 dataset_stats=dataset_stats,
                 pending=pending,
             )
-        except BaseException:
-            summarize_results(output_dir)
-            raise
-
-        summarize_results(output_dir)
-        remaining = _pending_tasks(output_dir, tasks)
+        finally:
+            summarize()
+        remaining = [job for job in pending if read_episode(output_dir, job) is None]
         if remaining:
             raise RuntimeError(
-                f"Workers exited successfully but {len(remaining)} task results are missing. "
-                f"Resume from {output_dir} after inspecting worker logs."
+                f"Workers exited but {len(remaining)} episode results are missing. "
+                f"Inspect the worker logs in {output_dir}."
             )
 
 

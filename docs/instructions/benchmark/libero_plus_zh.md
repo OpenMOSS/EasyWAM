@@ -61,6 +61,6 @@ python experiments/libero_plus/run_libero_plus_manager.py \
 
 有效类别为 `layout`、`camera`、`robot`、`language`、`light`、`background` 和 `noise`；难度范围为 1–5。task ID 会应用到每一个选中的 suite。
 
-`MULTIRUN.gpu_ids=null` 时 manager 使用前 `num_gpus` 张卡；否则从有序的 `gpu_ids` 候选池中选择前 `num_gpus` 项。模型 worker 在选中的 GPU 间轮询分配。每个 worker 独立加载一份模型，仿真从共享队列领取任务并选择健康的模型 worker；提高 `workers_per_gpu` 会增加模型显存占用。EGL 或 OSMesa 根据每张 GPU 上实际激活的环境总并发数选择。默认关闭视频和进度输出。
+`MULTIRUN.gpu_ids=null` 时 manager 使用前 `num_gpus` 张卡；否则从有序的 `gpu_ids` 候选池中选择前 `num_gpus` 项。模型 worker 在选中的 GPU 间轮询分配。每个 worker 独立加载一份模型，仿真从共享队列领取 episode并选择健康的模型 worker；提高 `workers_per_gpu` 会增加模型显存占用。LIBERO-Plus 始终使用 OSMesa，包括单环境。默认关闭视频和进度输出。
 
 结果写入 `evaluate_results/libero_plus/<task>/<timestamp>/`，包括 `tasks.jsonl`、worker 日志、逐任务结果、错误记录、`summary.json`、`summary.csv` 和 `task_results.csv`，并按 suite、扰动类别、难度以及类别与难度组合汇总。重新使用同一个 `EVALUATION.output_dir` 时会跳过有效结果，从中断位置继续。

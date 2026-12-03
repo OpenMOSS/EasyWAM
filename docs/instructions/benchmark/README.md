@@ -10,15 +10,17 @@ Published metrics across backbones are collected in the [benchmark results](../.
 | --- | --- | --- |
 | VLABench | Fixed official tracks 1/2/3/4/6 | [Setup and evaluation](vlabench.md) |
 | LIBERO | Standard four-suite evaluation | [Setup and evaluation](libero.md) |
-| LIBERO-Pro | Official five-dimension generalization evaluation | [Setup and evaluation](libero_pro.md) |
+| LIBERO-Pro | Four published generalization dimensions | [Setup and evaluation](libero_pro.md) |
 | LIBERO-Plus | Robustness evaluation with LIBERO checkpoints | [Setup and evaluation](libero_plus.md) |
 | RoboTwin | Clean and randomized evaluation | [Setup and evaluation](robotwin.md) |
 | RoboDojo | Official 42-task simulation evaluation | [Setup and evaluation](robodojo.md) |
 | RoboCasa365 | Official 50-task Human300 evaluation | [Setup and evaluation](robocasa.md) |
 
+Each benchmark has a manager, a worker, benchmark-specific helpers, and `result_utils.py`. Model servers and standalone simulator entrypoints live beside the benchmark that uses them. The shared LIBERO simulator and rollout live under `experiments/libero/`.
+
 ## Evaluation concurrency
 
-All seven managers use `MULTIRUN.workers_per_gpu` for model replicas per GPU and `MULTIRUN.sim_envs_per_gpu` for simulator environments per GPU. The two limits are independent. Simulators claim work from a shared queue and can share policy servers. RoboDojo runs one Isaac Sim work item per simulator GPU. Its `sim_envs_per_gpu` sets the number of vector environments in that process and defaults to 10.
+All seven managers use `MULTIRUN.workers_per_gpu` for model replicas per GPU and `MULTIRUN.sim_envs_per_gpu` for simulator environments per GPU. The two limits are independent. Simulators share policy servers and save one terminal result per episode. RoboDojo runs one Isaac Sim work item per simulator GPU. Its `sim_envs_per_gpu` sets the number of vector environments in that process and defaults to 10.
 
 ## Regenerate reports from existing results
 

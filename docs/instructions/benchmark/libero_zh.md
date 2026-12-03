@@ -55,6 +55,11 @@ python experiments/libero/run_libero_manager.py \
   MULTIRUN.inference_batch_size=4 MULTIRUN.inference_batch_wait_ms=10
 ```
 
-默认协议会评测四个 suite，每个任务执行 50 次。加上 `'MULTIRUN.task_ids=[0,2]'` 可只评测每个所选 suite 中编号为 0 和 2 的任务。`MULTIRUN.gpu_ids=null` 时使用前 `num_gpus` 张卡；否则从有序的 `gpu_ids` 候选池中选择前 `num_gpus` 项。模型 worker 在选中的 GPU 间轮询分配；每个 worker 独立加载一份模型，仿真从共享队列领取任务并选择健康的模型 worker。提高 `workers_per_gpu` 会增加模型显存占用。同一 GPU 只有一个活动环境时使用 EGL，存在并发环境时使用 OSMesa。默认关闭视频和进度渲染，可通过 `EVALUATION.video_mode`、`EVALUATION.visualize_future_video` 和 `EVALUATION.progress` 调整。
+默认协议会评测四个 suite，每个任务执行 50 次。加上 `'MULTIRUN.task_ids=[0,2]'` 可只评测每个所选 suite 中编号为 0 和 2 的任务。`MULTIRUN.gpu_ids=null` 时使用前 `num_gpus` 张卡；否则从有序的 `gpu_ids` 候选池中选择前 `num_gpus` 项。模型 worker 在选中的 GPU 间轮询分配；每个 worker 独立加载一份模型，仿真从共享队列领取 episode并选择健康的模型 worker。提高 `workers_per_gpu` 会增加模型显存占用。LIBERO 始终使用 OSMesa，包括单环境。默认关闭视频和进度渲染，可通过 `EVALUATION.video_mode`、`EVALUATION.visualize_future_video` 和 `EVALUATION.progress` 调整。
 
 结果保存在 `evaluate_results/libero/<task>/<timestamp>/`，其中包括 worker 日志、逐任务 JSON、`summary.json`、`summary.csv` 和 `task_success_rates.csv`。重新指定同一个 `EVALUATION.output_dir` 即可续评，manager 会跳过结果完整的任务。
+
+
+每个 episode 使用官方初始状态，执行 10 步静置，再按对应 suite 的官方步数上限打分。重用同一个 `EVALUATION.output_dir` 可从已保存的 episode 继续。配置改变时请新建目录。
+
+robosuite 1.4.0 下，`EVALUATION.chunk_camera_rendering=true` 会跳过静置和动作块之间用不到的相机帧。开启视频或预测帧诊断时保留所需相机帧。

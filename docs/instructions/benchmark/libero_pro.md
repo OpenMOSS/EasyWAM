@@ -69,7 +69,7 @@ The manager loads `libero_pro_root`, reads BDDL and initial states from `libero_
 
 ## Validation and evaluation
 
-Validate the source, assets, all 20 suites, and every task file without loading a model or using a GPU:
+Validate the source, assets, all 16 suites, and every task file without loading a model or using a GPU:
 
 ```bash
 python experiments/libero_pro/run_libero_pro_manager.py \
@@ -106,14 +106,14 @@ python experiments/libero_pro/run_libero_pro_manager.py \
   'MULTIRUN.task_ids=[0]'
 ```
 
-Valid perturbations are `object`, `position`, `semantic`, `task`, and `environment`. Task IDs apply to every selected suite/perturbation pair. Official step budgets are Spatial 220, Object 280, Goal 300, and LIBERO-10 520. Every task must provide at least 50 initial states.
+Valid perturbations are `object`, `position`, `semantic`, and `task`. Task IDs apply to every selected suite/perturbation pair. Official step budgets are Spatial 220, Object 280, Goal 300, and LIBERO-10 520. Every task must provide at least 50 initial states.
 
 ## Concurrency, results, and resume behavior
 
 `MULTIRUN.num_gpus`, `gpu_ids`, `workers_per_gpu`, `sim_envs_per_gpu`, `inference_batch_size`, and `inference_batch_wait_ms` have the same meaning as in other EasyWAM managers. Each model worker loads its own model and batcher. Simulators claim work from the shared queue and can use any healthy model worker.
 
-Results are written under `evaluate_results/libero_pro/<task>/<timestamp>/`. Outputs include the task manifest, upstream source metadata, isolated runtime configuration, worker logs, per-task results, error records, `summary.json`, `summary.csv`, `task_results.csv`, and `leaderboard.csv`. The leaderboard uses normalized 0–1 success rates and contains the official four-suite by five-perturbation matrix plus macro averages.
+Results are written under `evaluate_results/libero_pro/<task>/<timestamp>/`. Outputs include the task manifest, upstream source metadata, isolated runtime configuration, worker logs, per-episode results, task summaries, `summary.json`, `summary.csv`, `task_results.csv`, and `leaderboard.csv`. The leaderboard uses normalized 0–1 success rates and contains the official four-suite by four-perturbation matrix plus macro averages.
 
 Reusing `EVALUATION.output_dir` skips only results whose protocol metadata and all 50 episodes are complete. Corrupt and incomplete results are evaluated again. Partial runs report coverage, and a leaderboard is marked complete only when every selected cell is complete.
 
-This integration covers the official five-dimension, single-perturbation leaderboard only. It does not generate combined perturbations or include the later seven-case extension.
+Evaluation follows the four published single-perturbation suites for each base suite.

@@ -2,7 +2,7 @@
 
 [中文](robodojo_zh.md) | [Benchmark index](README.md) | [Data and training](../data/robodojo.md) | [Project README](../../../README.md)
 
-The evaluator runs RoboDojo's 42 simulation tasks with seeds 0, 1, and 2. The 12 Generalization tasks each use 25 standard and 25 `_random` episodes per seed; the other tasks use 50 episodes per seed.
+RoboDojo evaluates fixed evaluation layouts. Standard and randomized variants have separate results, with 25 or 50 episodes per task.
 
 ## Setup
 
@@ -17,7 +17,7 @@ git -C third_party/RoboDojo submodule update --init --recursive
 (cd third_party/RoboDojo && bash scripts/robodojo.sh doctor)
 ```
 
-Run the manager from the EasyWAM Python environment. The simulator clients use the separate `RoboDojo` conda environment by default. The manager installs its small `easywam_policy` client adapter into the RoboDojo checkout on first use; it will not overwrite a different adapter already present there.
+Run the manager from the EasyWAM Python environment. The simulator clients use the separate `RoboDojo` conda environment by default. The simulator loads EasyWAM’s client adapter from the project.
 
 ## Evaluation
 
@@ -34,7 +34,7 @@ To generate the selected task/seed list without loading a checkpoint or starting
 
 ```bash
 python experiments/robodojo/run_robodojo_manager.py \
-  EVALUATION.task_name=cover_blocks 'EVALUATION.seeds=[0]' \
+  EVALUATION.task_name=cover_blocks \
   MULTIRUN.create_only=true
 ```
 
@@ -56,8 +56,10 @@ For a one-episode connectivity test on one task:
 ```bash
 python experiments/robodojo/run_robodojo_manager.py \
   task=robodojo_easywam_mot_wan22 ckpt=<path/to/checkpoint.pt> \
-  EVALUATION.task_name=cover_blocks 'EVALUATION.seeds=[0]' \
+  EVALUATION.task_name=cover_blocks \
   EVALUATION.eval_num_episodes=1 MULTIRUN.num_gpus=1
 ```
 
-The official `_result.json` and per-camera videos stay in `third_party/RoboDojo/eval_result/RoboDojo/`. EasyWAM writes logs, the resolved configuration, `summary.json`, and `summary.csv` to `evaluate_results/robodojo/<task>/<timestamp>/`. Summary `success_rate` and `score` values are percentages (0–100), matching RoboDojo's official report. A complete official run also refreshes RoboDojo's `_summary.md`. Reuse `EVALUATION.output_dir=<existing-directory>` to resume. EasyWAM skips jobs with valid archives under that directory's `results/`. Use `EVALUATION.sim_env=null` only if the current Python environment already contains RoboDojo and Isaac Sim.
+The native `_result.json` and optional per-camera videos stay in `third_party/RoboDojo/eval_result/RoboDojo/`. EasyWAM writes logs, the resolved configuration, `summary.json`, and `summary.csv` to `evaluate_results/robodojo/<task>/<timestamp>/`. Summary `success_rate` and `mean_score` are in [0, 1]. Use the same output directory to resume completed layouts. Use `EVALUATION.sim_env=null` only if the current Python environment already contains RoboDojo and Isaac Sim.
+
+The protocol uses seed 1 and explicit native layout IDs for `arx_x5` and `arx_x5_randomized`. Each layout records steps, success and score. Videos are off by default and can be enabled with `EVALUATION.save_video=true`.

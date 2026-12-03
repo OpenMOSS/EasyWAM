@@ -169,22 +169,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
             }
         )
 
-    summary_rows: list[dict[str, Any]] = []
-    summary_rows.extend(
-        _aggregate("overall", tasks, results, errors, lambda _: ("overall",))
-    )
-    summary_rows.extend(
-        _aggregate("suite", tasks, results, errors, lambda task: (task.base_suite,))
-    )
-    summary_rows.extend(
-        _aggregate(
-            "perturbation",
-            tasks,
-            results,
-            errors,
-            lambda task: (task.perturbation,),
-        )
-    )
     matrix_rows = _aggregate(
         "suite_perturbation",
         tasks,
@@ -192,13 +176,13 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         errors,
         lambda task: (task.base_suite, task.perturbation),
     )
-    summary_rows.extend(matrix_rows)
+    summary_rows = matrix_rows
 
     cells = {
         (row["base_suite"], row["perturbation"]): row for row in matrix_rows
     }
     leaderboard_rows: list[dict[str, Any]] = []
-    complete_cell_rates: list[float] = []
+    dimension_rates = {perturbation: [] for perturbation in PERTURBATION_SUFFIXES}
     selected_bases = [
         suite for suite in BASE_SUITES if any(t.base_suite == suite for t in tasks)
     ]
@@ -209,22 +193,19 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
     ]
     for base_suite in selected_bases:
         row: dict[str, Any] = {"base_suite": base_suite}
-        suite_rates: list[float] = []
         for perturbation in selected_perturbations:
             cell = cells.get((base_suite, perturbation))
             complete = bool(cell) and cell["missing_tasks"] == 0
             rate = None if not complete else cell["success_rate"]
             row[perturbation] = "" if rate is None else rate
             if rate is not None:
-                suite_rates.append(float(rate))
-                complete_cell_rates.append(float(rate))
-        row["average"] = "" if not suite_rates else sum(suite_rates) / len(suite_rates)
+                dimension_rates[perturbation].append(float(rate))
         leaderboard_rows.append(row)
-    leaderboard_average = (
-        None
-        if not complete_cell_rates
-        else sum(complete_cell_rates) / len(complete_cell_rates)
-    )
+    dimension_macro_averages = {
+        perturbation: sum(dimension_rates[perturbation]) / len(selected_bases)
+        if len(dimension_rates[perturbation]) == len(selected_bases) else None
+        for perturbation in selected_perturbations
+    }
     leaderboard_complete = all(
         cells.get((base_suite, perturbation), {}).get("missing_tasks") == 0
         for base_suite in selected_bases
@@ -238,7 +219,7 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "missing_tasks": len(tasks) - len(results),
         "infrastructure_errors": len(errors),
         "leaderboard_complete": leaderboard_complete,
-        "leaderboard_average": leaderboard_average,
+        "dimension_macro_averages": dimension_macro_averages,
         "groups": summary_rows,
     }
     _write_json(output_dir / "summary.json", summary_payload, sort_keys=True)
@@ -255,25 +236,15 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         if task_columns:
             writer.writeheader()
             writer.writerows(task_rows)
-    leaderboard_columns = ["base_suite", *selected_perturbations, "average"]
+    leaderboard_columns = ["base_suite", *selected_perturbations]
     with (output_dir / "leaderboard.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=leaderboard_columns)
         writer.writeheader()
         writer.writerows(leaderboard_rows)
 
-    overall = summary_rows[0] if summary_rows else None
     print("\n=== LIBERO-Pro Summary ===")
-    if overall:
-        print(
-            f"Coverage: {overall['completed_tasks']}/{overall['selected_tasks']} "
-            f"({overall['coverage_percent']:.2f}%)"
-        )
-        rate = overall["success_rate_percent"]
-        rate_text = "N/A" if rate is None else f"{rate:.2f}%"
-        print(f"Success rate over completed episodes: {rate_text}")
-        print(f"Infrastructure errors: {overall['infrastructure_errors']}")
-    average_text = "N/A" if leaderboard_average is None else f"{leaderboard_average:.4f}"
-    print(f"Leaderboard macro average: {average_text} (complete={leaderboard_complete})")
+    print(f"Coverage: {len(results)}/{len(tasks)} tasks")
+    print(f"Infrastructure errors: {len(errors)}")
     print(f"Summary JSON: {output_dir / 'summary.json'}")
     print(f"Leaderboard CSV: {output_dir / 'leaderboard.csv'}")
     return summary_payload

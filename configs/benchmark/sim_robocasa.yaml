@@ -7,7 +7,6 @@ defaults:
 
 ckpt: null
 gpu_id: 0
-# RoboCasa's reference evaluation uses seed 7.
 seed: 7
 
 model:
@@ -17,17 +16,13 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
-  robocasa_root: ./third_party/robocasa
+  robocasa_runtime: ./third_party/roboscope-runtime/robocasa365
   task_name: null
   split: pretrain
   num_trials: 50
   output_dir: ./evaluate_results/robocasa/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
 
-  replan_steps: 16
   video_mode: none
-  video_fps: 20
-  progress: false
-  timing_enabled: false
   torch_compile: false
   torch_compile_mode: reduce-overhead
   torch_compile_backend: inductor

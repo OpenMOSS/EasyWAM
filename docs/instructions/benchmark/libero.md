@@ -55,6 +55,11 @@ python experiments/libero/run_libero_manager.py \
   MULTIRUN.inference_batch_size=4 MULTIRUN.inference_batch_wait_ms=10
 ```
 
-The default protocol evaluates all four suites for 50 trials per task. Add `'MULTIRUN.task_ids=[0,2]'` to run those task IDs in every selected suite. IDs are zero-based. With `MULTIRUN.gpu_ids=null`, the first `num_gpus` devices are used; otherwise the first `num_gpus` entries of the ordered `gpu_ids` candidate pool are selected. Workers are distributed across the selected GPUs in round-robin order; each worker loads its own model and batcher. Simulators claim tasks dynamically and can use any healthy model worker. Increasing `workers_per_gpu` increases model memory use. One active environment uses EGL and concurrent environments on the same GPU use OSMesa. Videos and progress rendering are disabled by default and can be controlled with `EVALUATION.video_mode`, `EVALUATION.visualize_future_video`, and `EVALUATION.progress`.
+The default protocol evaluates all four suites for 50 trials per task. Add `'MULTIRUN.task_ids=[0,2]'` to run those task IDs in every selected suite. IDs are zero-based. With `MULTIRUN.gpu_ids=null`, the first `num_gpus` devices are used; otherwise the first `num_gpus` entries of the ordered `gpu_ids` candidate pool are selected. Workers are distributed across the selected GPUs in round-robin order; each worker loads its own model and batcher. Simulators claim episodes dynamically and can use any healthy model worker. Increasing `workers_per_gpu` increases model memory use. LIBERO uses OSMesa at every concurrency level. Videos and progress rendering are disabled by default and can be controlled with `EVALUATION.video_mode`, `EVALUATION.visualize_future_video`, and `EVALUATION.progress`.
 
 Results are stored under `evaluate_results/libero/<task>/<timestamp>/`, including worker logs, task JSON files, `summary.json`, `summary.csv`, and `task_success_rates.csv`. Reusing an explicit `EVALUATION.output_dir` resumes the run by skipping valid completed tasks.
+
+
+The worker uses the published initial state for each episode, with 10 settle steps and the official suite horizon. Reusing `EVALUATION.output_dir` resumes completed episodes from `episodes/`. Use a fresh directory for a different configuration.
+
+With robosuite 1.4.0, `EVALUATION.chunk_camera_rendering=true` skips the unused samples within each settle sequence or action chunk. The camera guard checks the native observables before taking effect. Video and future-frame diagnostics collect their required frames.

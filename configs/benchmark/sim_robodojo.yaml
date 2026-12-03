@@ -20,7 +20,8 @@ EVALUATION:
   env_cfg_type: arx_x5
   action_type: joint
   task_name: null
-  seeds: [0, 1, 2]
+  save_video: false
+  suites: [arx_x5, arx_x5_randomized]
   eval_num_episodes: null # null uses the official 25/50-episode protocol
   sim_env: RoboDojo # null uses the current Python environment
   output_dir: ./evaluate_results/robodojo/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}

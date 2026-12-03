@@ -1,8 +1,12 @@
 """RoboTwin task discovery, configuration and policy launch helpers."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-import sys
+import pickle
+import subprocess
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +14,9 @@ import yaml
 from omegaconf import DictConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ROBOTWIN_TASK_CONFIG_ROOT = Path("env_cfg/task_config")
+PROTOCOL_ID = "robotwin2-native-step-lim-v3"
+RUNTIME_COMMIT = "0fe7d15a86ae19d9411a52520683039cfc81d9ff"
+SEED_SHA256 = "fcf53b772ab56fb689d041a2ab67b1ad28c42b219fc241e370b72e440aa073bc"
 
 PHASE_BY_TASK_CONFIG = {"demo_clean": "clean", "demo_randomized": "random"}
 
@@ -27,97 +33,63 @@ def select_task_phases(task_configs):
     return [(PHASE_BY_TASK_CONFIG[config], config) for config in task_configs]
 
 
-def validate_robotwin_root(robotwin_root: Path, eval_script: str) -> Path:
-    root = robotwin_root.expanduser().resolve()
-    required = (
-        Path(eval_script),
-        ROBOTWIN_TASK_CONFIG_ROOT / "_eval_step_limit.yml",
-        ROBOTWIN_TASK_CONFIG_ROOT / "demo_clean.yml",
-        ROBOTWIN_TASK_CONFIG_ROOT / "demo_randomized.yml",
-        Path("XPolicyLab/client_server/ws/model_server.py"),
-    )
-    missing = [str(path) for path in required if not (root / path).is_file()]
-    if missing:
-        raise FileNotFoundError(
-            f"Invalid RoboTwin checkout at {root}; missing: {', '.join(missing)}. "
-            "Clone it with --recurse-submodules."
-        )
-    return root
+def load_runtime(install_dir, *, create_only=False):
+    manifest = json.loads((install_dir / "benchmark-manifest.json").read_text(encoding="utf-8"))
+    runtime = manifest["runtime"]
+    protocol = manifest["benchmark_protocols"]["robotwin"]
+    if protocol["protocol_id"] != PROTOCOL_ID or protocol["robotwin_runtime_commit"] != RUNTIME_COMMIT:
+        raise ValueError(f"RoboTwin requires a prepared {PROTOCOL_ID} runtime.")
+    root = install_dir / runtime["benchmark_root"]
+    if not create_only:
+        commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+        if commit != RUNTIME_COMMIT:
+            raise ValueError(f"Prepared RoboTwin runtime must be at {RUNTIME_COMMIT}, found {commit}.")
+        for file in ("benchmark_python", "launcher_path", "deploy_policy_path"):
+            if not (install_dir / runtime[file]).is_file():
+                raise FileNotFoundError(install_dir / runtime[file])
+    return root, runtime, protocol["tasks"]
 
 
-def optional_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return None if text.lower() in {"", "none", "null"} else text
+def build_episode_manifest(install_dir, output, selected, count, task_name, *, create_only=False):
+    from experiments.result_io import prepare_episodes
 
+    root, runtime, tasks = load_runtime(install_dir, create_only=create_only)
+    if not 1 <= count <= 100:
+        raise ValueError("RoboTwin requires between 1 and 100 episodes per selected task.")
+    if task_name is not None:
+        if task_name not in tasks:
+            raise ValueError(f"Unknown RoboTwin task {task_name}.")
+        tasks = [task_name]
+    horizons = yaml.safe_load((root / "task_config/_eval_step_limit.yml").read_text(encoding="utf-8"))
+    archive_path = install_dir / runtime["seed_cache_archive_path"]
+    if hashlib.sha256(archive_path.read_bytes()).hexdigest() != SEED_SHA256:
+        raise ValueError(f"RoboTwin v3 seed archive checksum mismatch: {archive_path}")
 
-def build_eval_command(
-    *,
-    robotwin_root: Path,
-    eval_script: str,
-    task_name: str,
-    task_config: str,
-    policy_name: str,
-    checkpoint_tag: str,
-    host: str,
-    port: int,
-    env_cfg_type: str,
-    action_type: str,
-    seed: int,
-    episodes: int,
-    instruction_type: str | None,
-) -> list[str]:
-    if action_type != "joint":
-        raise ValueError("EasyWAM RoboTwin evaluation supports action_type=joint.")
-    command = [
-        sys.executable,
-        "-u",
-        str(robotwin_root / eval_script),
-        "--bench_name",
-        "RoboTwin",
-        "--task_name",
-        task_name,
-        "--env_cfg_type",
-        env_cfg_type,
-        "--policy_name",
-        policy_name,
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--protocol",
-        "ws",
-        "--root_dir",
-        str(robotwin_root),
-        "--device_id",
-        "0",
-        "--additional_info",
-        f"ckpt_name={checkpoint_tag},action_type={action_type}",
-        "--seed",
-        str(seed),
-        "--task_config",
-        task_config,
-        "--test_num",
-        str(episodes),
-    ]
-    if instruction_type is not None:
-        command.extend(("--instruction_type", instruction_type))
-    return command
-
-
-def prepare_phase_root(robotwin_root: Path, phase_root: Path) -> None:
-    """Expose RoboTwin's relative assets while keeping output local to this phase."""
-    assets = (robotwin_root / "assets").resolve()
-    if not assets.is_dir():
-        raise FileNotFoundError(f"RoboTwin assets directory not found: {assets}")
-    phase_root.mkdir(parents=True, exist_ok=True)
-    asset_link = phase_root / "assets"
-    try:
-        asset_link.symlink_to(assets, target_is_directory=True)
-    except FileExistsError:
-        if not asset_link.is_symlink() or asset_link.resolve() != assets:
-            raise FileExistsError(f"Expected {asset_link} to link to {assets}") from None
+    jobs = []
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for phase, suite in selected:
+            for task in tasks:
+                relative = Path("seed-cache") / suite / f"{task}.pkl"
+                with archive.extractfile(relative.as_posix()) as handle:
+                    data = handle.read()
+                cache = output / relative
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                if cache.exists() and cache.read_bytes() != data:
+                    raise ValueError(f"RoboTwin cached inputs differ: {cache}")
+                if not cache.exists():
+                    temporary = cache.with_suffix(".tmp")
+                    temporary.write_bytes(data)
+                    temporary.replace(cache)
+                entries = pickle.loads(data)
+                if len(entries) != 100:
+                    raise ValueError(f"RoboTwin v3 requires 100 cached inputs for {suite}/{task}.")
+                for index, entry in enumerate(entries[:count]):
+                    jobs.append({
+                        "task_name": task, "phase": phase, "task_config": suite,
+                        "episode_id": index, "seed": int(entry["seed"]),
+                        "episode_protocol": PROTOCOL_ID, "max_steps": int(horizons[task]),
+                    })
+    return tasks, prepare_episodes(output, jobs)
 
 
 def _resolve_path(path_str: str, *, base: Path = PROJECT_ROOT) -> Path:
@@ -153,20 +125,3 @@ def _resolve_dataset_stats_path(cfg: DictConfig, ckpt_path: Path) -> Path:
         "Failed to locate dataset_stats.json. Pass "
         "EVALUATION.dataset_stats_path=/path/to/dataset_stats.json."
     )
-
-
-def _resolve_ckpt_tag(ckpt_path: Path) -> str:
-    parts = ckpt_path.resolve().parts
-    if "runs" in parts:
-        index = parts.index("runs")
-        if index + 2 < len(parts):
-            return f"{parts[index + 1]}_{parts[index + 2]}"
-    return ckpt_path.stem
-
-
-def _load_all_tasks(robotwin_root: Path) -> list[str]:
-    task_file = robotwin_root / "env_cfg" / "task_config" / "_eval_step_limit.yml"
-    payload = yaml.safe_load(task_file.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or not payload:
-        raise ValueError(f"Invalid task map: {task_file}")
-    return list(dict.fromkeys(str(key) for key in payload))

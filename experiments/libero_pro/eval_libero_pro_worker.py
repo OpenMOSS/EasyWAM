@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 import logging
 import os
 import sys
-import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -22,12 +21,12 @@ for path in (PROJECT_ROOT, SRC_ROOT):
         sys.path.insert(0, str(path))
 
 from experiments.libero_pro.libero_pro_utils import (  # noqa: E402
-    TaskSpec,
     activate_runtime,
+    get_libero_env,
     instantiate_suite,
     resolve_path,
 )
-from experiments.libero_pro.result_utils import error_path, is_valid_result, result_path, write_json_atomic
+from experiments.result_io import read_episode, write_episode
 from experiments.local_policy import connect_policy, serve_local_policy
 from experiments.rollout_pool import RolloutDispatcher  # noqa: E402
 
@@ -50,9 +49,10 @@ def main(cfg: DictConfig) -> None:
     # Import only after the requested LIBERO-Pro checkout has been activated.
     from libero.libero import benchmark
 
-    from experiments.libero_pro.rollout import (
+    from experiments.libero.rollout import (
         build_eval_runtime,
-        evaluate_task_with_runtime,
+        evaluate_task_episode,
+        open_task_environment,
     )
 
     task_file = resolve_path(str(task_file_value))
@@ -70,81 +70,51 @@ def main(cfg: DictConfig) -> None:
 
     def actor_main(actor_index: int) -> None:
         suites = {}
-        while True:
-            with dispatcher.job() as claimed:
-                if claimed is None:
-                    return
-                task_index, raw, endpoint = claimed
-                with connect_policy(endpoint) as policy:
-                    runtime = replace(base_runtime, model=policy)
-                    task = TaskSpec.from_dict(json.loads(raw))
-                    destination = result_path(output_dir, task)
-                    if is_valid_result(destination, task):
+        task_key = None
+        with ExitStack() as environments:
+            while True:
+                with dispatcher.job() as claimed:
+                    if claimed is None:
+                        return
+                    task_index, raw, endpoint = claimed
+                    job = json.loads(raw)
+                    if read_episode(output_dir, job) is not None:
                         continue
-                    task_error_path = error_path(output_dir, task)
-                    task_error_path.unlink(missing_ok=True)
-                    task_start = time.time()
-                    try:
-                        logging.info(
-                            "[Task %d/%d] Actor %d started %s:%d (%s)",
-                            task_index + 1,
-                            len(dispatcher.tasks),
-                            actor_index,
-                            task.suite,
-                            task.task_id,
-                            task.task_name,
+                    suite_name = job["suite"]
+                    task_id = job["task_id"]
+                    if suite_name not in suites:
+                        suites[suite_name] = instantiate_suite(benchmark, suite_name)
+                    suite = suites[suite_name]
+                    if str(suite.get_task(task_id).name) != job["task_name"]:
+                        raise RuntimeError(f"Task manifest mismatch for {suite_name}:{task_id}.")
+                    local_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+                    with open_dict(local_cfg):
+                        local_cfg.EVALUATION.task_suite_name = suite_name
+                        local_cfg.EVALUATION.task_id = task_id
+                        local_cfg.EVALUATION.max_steps = job["max_steps"]
+                    if task_key != (suite_name, task_id):
+                        environments.close()
+                        initial_states = suite.get_task_init_states(task_id)
+                        env, description = open_task_environment(local_cfg, suite.get_task(task_id), get_libero_env)
+                        environments.callback(env.close)
+                        task_key = (suite_name, task_id)
+                    logging.info(
+                        "[Episode %d/%d] Actor %d started %s:%d:%d",
+                        task_index + 1, len(dispatcher.tasks), actor_index, suite_name, task_id,
+                        job["episode_id"],
+                    )
+                    with connect_policy(endpoint) as policy:
+                        runtime = replace(base_runtime, model=policy)
+                        result = evaluate_task_episode(
+                            local_cfg, runtime, initial_states=initial_states, episode_id=job["episode_id"],
+                            env=env, task_description=description,
                         )
-                        local_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
-                        with open_dict(local_cfg):
-                            local_cfg.EVALUATION.task_suite_name = task.suite
-                            local_cfg.EVALUATION.task_id = task.task_id
-                            local_cfg.EVALUATION.num_trials = task.num_trials
-                            local_cfg.EVALUATION.max_steps = task.max_steps
-                        if task.suite not in suites:
-                            suites[task.suite] = instantiate_suite(benchmark, task.suite)
-                        task_suite = suites[task.suite]
-                        actual_name = str(task_suite.get_task(task.task_id).name)
-                        if actual_name != task.task_name:
-                            raise RuntimeError(
-                                f"Task manifest mismatch for {task.suite}:{task.task_id}: "
-                                f"expected {task.task_name!r}, upstream has {actual_name!r}."
-                            )
-                        results = evaluate_task_with_runtime(
-                            local_cfg,
-                            runtime,
-                            task_suite=task_suite,
-                            result_metadata={
-                                "base_suite": task.base_suite,
-                                "perturbation": task.perturbation,
-                                "official_max_steps": task.max_steps,
-                                "protocol": task.protocol,
-                                "source_commit": task.source_commit,
-                            },
-                        )
-                        write_json_atomic(destination, results)
-                        logging.info(
-                            "[Task %d/%d] Actor %d completed %s:%d: successes=%d/%d duration=%.2fs",
-                            task_index + 1,
-                            len(dispatcher.tasks),
-                            actor_index,
-                            task.suite,
-                            task.task_id,
-                            results["successes"],
-                            results["total_episodes"],
-                            results["duration"],
-                        )
-                    except BaseException as exc:
-                        write_json_atomic(
-                            task_error_path,
-                            {
-                                **task.to_dict(),
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                                "traceback": traceback.format_exc(),
-                                "duration": time.time() - task_start,
-                            },
-                        )
-                        raise
+                    write_episode(output_dir, job, result)
+                    logging.info(
+                        "[Episode %d/%d] %s:%d:%d %s after %d steps (%.2fs)",
+                        task_index + 1, len(dispatcher.tasks), suite_name, task_id, job["episode_id"],
+                        result["termination"], result["steps"], result["duration"],
+                    )
 
     with ThreadPoolExecutor(
         max_workers=actor_count, thread_name_prefix="rollout"

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 import hydra
@@ -18,24 +18,26 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from experiments.robodojo.result_utils import (  # noqa: E402
-    archive_result,
-    archived_result,
+    layout_result_path,
+    read_layout,
+    read_native_results,
     result_parent,
-    valid_result,
     summarize_results,
-    write_official_summary,
 )
 from experiments.robodojo.robodojo_utils import (  # noqa: E402
     _checkpoint_tag,
     _resolve_dataset_stats_path,
     _resolve_path,
-    _select_jobs,
+    select_protocol_tasks,
     _sim_launch,
     create_task_file,
-    install_policy_adapter,
     load_inventory,
+    policy_config,
+    server_command,
     validate_robodojo_root,
 )
+from experiments.robodojo.eval_robodojo_worker import REPLACEMENTS, evaluator_source, main_source
+from experiments.result_io import prepare_episodes, write_json_atomic
 from experiments.rollout_pool import (
     build_worker_slots,
     evaluation_directory,
@@ -44,7 +46,6 @@ from experiments.rollout_pool import (
     run_client_pool,
     wait_for_server,
 )
-from experiments.robodojo.policy_server import policy_config, server_command
 
 
 def _terminate(processes: list[subprocess.Popen]) -> None:
@@ -100,17 +101,10 @@ def main(cfg: DictConfig) -> None:
         eval_script=str(cfg.EVALUATION.eval_script), env_cfg_type=str(cfg.EVALUATION.env_cfg_type),
     )
     records = load_inventory(root)
-    if cfg.EVALUATION.task_name is None:
-        canonical = [record for record in records if record.get("variant") == "standard"]
-        random_variants = [record for record in records if record.get("variant") == "random"]
-        if len(canonical) != 42 or len(random_variants) != 12:
-            raise ValueError(
-                "Expected the official RoboDojo inventory of 42 tasks and "
-                f"12 random variants; found {len(canonical)} and {len(random_variants)}."
-            )
     override = cfg.EVALUATION.eval_num_episodes
-    override = None if override is None else int(override)
-    jobs = _select_jobs(records, cfg.EVALUATION.task_name, list(cfg.EVALUATION.seeds), override)
+    jobs = select_protocol_tasks(
+        records, cfg.EVALUATION.task_name, list(cfg.EVALUATION.suites), override,
+    )
     if not jobs:
         raise ValueError("No RoboDojo jobs selected.")
     create_only = bool(cfg.MULTIRUN.get("create_only", False))
@@ -125,11 +119,17 @@ def main(cfg: DictConfig) -> None:
         stats = _resolve_dataset_stats_path(cfg, checkpoint)
     output_dir = _resolve_path(str(cfg.EVALUATION.output_dir), base=PROJECT_ROOT)
     with evaluation_directory(output_dir, cfg):
-        _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create_only)
+        _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only)
 
 
-def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create_only):
+def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
     output_dir.mkdir(parents=True, exist_ok=True)
+    episodes = prepare_episodes(output_dir, (
+        {"task_name": job["task_name"], "suite": job["suite"], "seed": job["seed"],
+         "layout_id": layout, "episode_protocol": "roboscope-robodojo-arx-x5"}
+        for job in jobs for layout in range(job["episodes"])
+    ))
+    identities = {(job["task_name"], job["layout_id"]): job for job in episodes}
     OmegaConf.save(cfg, output_dir / "manager_config.yaml")
     task_file_value = cfg.MULTIRUN.get("task_file")
     selected_task_file = (
@@ -140,18 +140,10 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create
     if create_only:
         return
     assert checkpoint is not None and stats is not None
-    install_policy_adapter(root)
+    for module in REPLACEMENTS:
+        evaluator_source(root, module)
+    main_source(root / str(cfg.EVALUATION.eval_script))
     tag = _checkpoint_tag(checkpoint)
-    pending = [
-        job for job in jobs
-        if not valid_result(archived_result(output_dir, job), job["episodes"])
-    ]
-    print(f"RoboDojo: {len(jobs) - len(pending)} complete; {len(pending)} pending", flush=True)
-    if not pending:
-        summarize_results(output_dir, jobs)
-        if override is None and cfg.EVALUATION.task_name is None and list(cfg.EVALUATION.seeds) == [0, 1, 2]:
-            write_official_summary(root)
-        return
 
     multirun = cfg.MULTIRUN
     num_gpus = int(multirun.num_gpus)
@@ -169,6 +161,21 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create
     sim_envs_per_gpu = multirun.sim_envs_per_gpu
     if type(sim_envs_per_gpu) is not int or sim_envs_per_gpu <= 0:
         raise ValueError("MULTIRUN.sim_envs_per_gpu must be a positive integer.")
+
+    pending = []
+    for job in jobs:
+        task = job["task_name"]
+        layouts = [index for index in range(job["episodes"]) if read_layout(output_dir, identities[task, index]) is None]
+        pending.extend(
+            {**job, "layout_ids": layouts[start:start + sim_envs_per_gpu]}
+            for start in range(0, len(layouts), sim_envs_per_gpu)
+        )
+    missing = sum(len(job["layout_ids"]) for job in pending)
+    print(f"RoboDojo episodes: {len(episodes) - missing} complete; {missing} pending", flush=True)
+    if not pending:
+        summarize_results(output_dir, jobs, identities)
+        return
+
     env_slots = build_worker_slots(
         num_gpus=len(env_ids), gpu_ids=env_ids, workers_per_gpu=1, pending_jobs=len(pending),
     )
@@ -211,15 +218,18 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create
         def run_one(slot, job_index, job, endpoint, server):
             task_name = str(job["task_name"])
             seed = int(job["seed"])
-            log_path = log_dir / f"sim_{slot.worker_index:03d}_{task_name}_seed{seed}.log"
+            layouts = job["layout_ids"]
+            identity = f"{output_dir}:{task_name}:{layouts}"
+            run_id = "easywam-" + sha256(identity.encode()).hexdigest()[:24]
+            log_path = log_dir / f"sim_{task_name}_{layouts[0]:04d}.log"
             command, env = _sim_launch(
                 root=root, eval_script=str(cfg.EVALUATION.eval_script),
-                task_name=task_name, seed=seed, episodes=int(job["episodes"]),
+                task_name=task_name, seed=seed, episodes=len(layouts),
                 env_cfg_type=str(cfg.EVALUATION.env_cfg_type), checkpoint_tag=tag,
                 physical_gpu=slot.gpu_id, port=int(endpoint),
                 sim_env=None if cfg.EVALUATION.sim_env is None else str(cfg.EVALUATION.sim_env),
-                sim_envs_per_gpu=sim_envs_per_gpu,
-                run_id=f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{os.getpid()}_{job_index}",
+                sim_envs_per_gpu=len(layouts), run_id=run_id, layout_ids=layouts,
+                save_video=bool(cfg.EVALUATION.save_video),
             )
             print(f"[{job_index + 1}/{len(pending)}] GPU {slot.gpu_id}: {task_name} seed={seed}", flush=True)
             code = _run_client_with_retries(
@@ -229,9 +239,9 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create
                 raise RuntimeError(f"RoboDojo client failed ({code}); inspect {log_path}")
             parent = result_parent(root, task_name, str(cfg.EVALUATION.env_cfg_type), seed, tag)
             result = parent / env["ROBODOJO_RUN_ID"] / "_result.json"
-            if not valid_result(result, int(job["episodes"])):
-                raise RuntimeError(f"RoboDojo client exited without a complete result; inspect {log_path}")
-            archive_result(result, archived_result(output_dir, job))
+            for row in read_native_results(result, layouts):
+                identity = identities[task_name, row["layout_id"]]
+                write_json_atomic(layout_result_path(output_dir, identity), {**row, "job": identity})
 
         def abort():
             stop.set()
@@ -246,10 +256,10 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, override, create
         _terminate(servers)
         for handle in handles:
             handle.close()
-        rows = summarize_results(output_dir, jobs)
-        print(f"RoboDojo complete jobs: {sum(row['complete'] for row in rows)}/{len(rows)}", flush=True)
-    if all(row["complete"] for row in rows) and override is None and cfg.EVALUATION.task_name is None and list(cfg.EVALUATION.seeds) == [0, 1, 2]:
-        write_official_summary(root)
+        rows = summarize_results(output_dir, jobs, identities)
+        print(f"RoboDojo complete tasks: {sum(row['complete'] for row in rows)}/{len(rows)}", flush=True)
+    if not all(row["complete"] for row in rows):
+        raise RuntimeError(f"Incomplete RoboDojo results in {output_dir}")
     print(f"EasyWAM summary: {output_dir}")
 
 

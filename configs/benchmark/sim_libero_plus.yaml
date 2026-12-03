@@ -23,7 +23,7 @@ EVALUATION:
   progress: false
   timing_enabled: false
   # Preserve task.language while removing only appended perturbation metadata.
-  prompt_source: task_language_without_metadata
+  prompt_source: task_language
   torch_compile: false
   # reduce-overhead uses CUDA graphs when eligible and is suited to repeated batch-1 inference.
   torch_compile_mode: reduce-overhead
@@ -32,7 +32,9 @@ EVALUATION:
   torch_compile_dynamic: false
   torch_compile_options: {}
 
-  num_steps_wait: 30
+  chunk_camera_rendering: false
+  env_seed: 7
+  num_steps_wait: 10
   replan_steps: 10
   binarize_gripper: true
   use_action_ensembler: false

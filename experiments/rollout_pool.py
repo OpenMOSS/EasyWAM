@@ -14,7 +14,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
-from typing import Sequence
+from typing import MutableMapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -368,3 +368,16 @@ def evaluation_directory(output_dir: Path, cfg, *, check_config: bool = True):
             if not planned_only and (create_only or identity(previous) != identity(cfg)):
                 raise ValueError(f"Evaluation config differs from {saved}; choose a new output_dir.")
         yield
+
+
+def configure_osmesa_worker_env(env: MutableMapping[str, str], _concurrent_envs: int) -> str:
+    env["MUJOCO_GL"] = "osmesa"
+    env["PYOPENGL_PLATFORM"] = "osmesa"
+    return "osmesa"
+
+
+def configure_egl_worker_env(env: MutableMapping[str, str], _concurrent_envs: int) -> str:
+    env["MUJOCO_GL"] = "egl"
+    env["PYOPENGL_PLATFORM"] = "egl"
+    env["MUJOCO_EGL_DEVICE_ID"] = env["CUDA_VISIBLE_DEVICES"]
+    return "egl"

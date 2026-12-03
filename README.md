@@ -71,7 +71,7 @@ EasyWAM is a unified research codebase designed to make World Action Model devel
 | Benchmark | Supported | Training | Evaluation |
 | --- | :---: | --- | --- |
 | LIBERO | ✅ | Full-parameter and LoRA | Standard evaluation |
-| LIBERO-Pro | ✅ | Uses LIBERO checkpoints | Official five-dimension generalization evaluation |
+| LIBERO-Pro | ✅ | Uses LIBERO checkpoints | Four published generalization dimensions |
 | LIBERO-Plus | ✅ | Uses LIBERO checkpoints | Robustness evaluation |
 | RoboTwin | ✅ | Full-parameter and LoRA | Clean and randomized evaluation |
 | RoboDojo | ✅ | Full-parameter and LoRA | Official 42-task simulation evaluation |

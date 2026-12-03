@@ -15,15 +15,21 @@ WORKER_ENTRY = PROJECT_ROOT / "experiments" / "libero" / "eval_libero_worker.py"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiments.render_backend import (  # noqa: E402
-    configure_mujoco_worker_env,
-)
-from experiments.libero.result_utils import summarize_results, valid_result_path  # noqa: E402
 from experiments.rollout_pool import (
     build_pool_slots,
+    configure_osmesa_worker_env,
     evaluation_directory,
     resolve_gpu_ids,
     run_worker_pools,
+)
+from experiments.libero.result_utils import summarize_results  # noqa: E402
+from experiments.libero.libero_utils import get_max_steps
+from experiments.result_io import (
+    aggregate_episodes,
+    episode_jobs,
+    prepare_episodes,
+    read_episode,
+    write_jsonl,
 )
 
 
@@ -75,24 +81,22 @@ def _is_blocked_override(raw: str) -> bool:
     )
 
 
-def run_evaluation(cfg: DictConfig, task_file: Path, task_choice: str, output_dir: Path) -> None:
-    all_tasks = _read_task_lines(task_file)
+def run_evaluation(cfg: DictConfig, groups, task_choice: str, output_dir: Path) -> None:
+    jobs = [job for group in groups.values() for job in group]
+    pending = [job for job in jobs if read_episode(output_dir, job) is None]
     expected_episodes = int(cfg.EVALUATION.num_trials)
-    selected = set()
-    tasks = []
-    for task in all_tasks:
-        suite_name, raw_task_id = task.split(",", 1)
-        item = (suite_name, int(raw_task_id))
-        if item in selected:
-            raise ValueError(f"Duplicate LIBERO task: {item}")
-        selected.add(item)
-        if valid_result_path(
-            output_dir, suite_name, int(raw_task_id), expected_episodes
-        ) is None:
-            tasks.append(task)
-    print(f"Completed tasks: {len(all_tasks) - len(tasks)}; pending tasks: {len(tasks)}")
-    if not tasks:
-        summarize_results(str(output_dir), selected=selected, expected_episodes=expected_episodes)
+
+    def summarize():
+        for (suite, task_id), group in groups.items():
+            aggregate_episodes(
+                output_dir, group, output_dir / suite / f"gpu0_task{task_id}_results.json",
+                {"task_suite": suite, "task_id": task_id},
+            )
+        summarize_results(str(output_dir), selected=set(groups), expected_episodes=expected_episodes)
+
+    print(f"Completed episodes: {len(jobs) - len(pending)}; pending episodes: {len(pending)}")
+    if not pending:
+        summarize()
         return
     num_gpus = int(cfg.MULTIRUN.num_gpus)
     gpu_ids = resolve_gpu_ids(
@@ -107,7 +111,7 @@ def run_evaluation(cfg: DictConfig, task_file: Path, task_choice: str, output_di
         )
     slots, env_slots = build_pool_slots(
         gpu_ids, workers_per_gpu=workers_per_gpu,
-        sim_envs_per_gpu=cfg.MULTIRUN.sim_envs_per_gpu, pending_jobs=len(tasks),
+        sim_envs_per_gpu=cfg.MULTIRUN.sim_envs_per_gpu, pending_jobs=len(pending),
     )
 
     worker_dir = output_dir / "workers"
@@ -116,8 +120,8 @@ def run_evaluation(cfg: DictConfig, task_file: Path, task_choice: str, output_di
     log_dir.mkdir(parents=True, exist_ok=True)
     extra = [value for value in HydraConfig.get().overrides.task if not _is_blocked_override(value)]
     specs = []
-    shared_task_path = worker_dir / "pending_tasks.txt"
-    shared_task_path.write_text("\n".join(tasks) + "\n", encoding="utf-8")
+    shared_task_path = worker_dir / "pending_episodes.jsonl"
+    write_jsonl(shared_task_path, pending)
 
     for slot in slots:
         worker_index = slot.worker_index
@@ -146,12 +150,11 @@ def run_evaluation(cfg: DictConfig, task_file: Path, task_choice: str, output_di
     try:
         run_worker_pools(
             specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir,
-            configure_render=configure_mujoco_worker_env,
+            configure_render=configure_osmesa_worker_env,
         )
     finally:
-        summarize_results(str(output_dir), selected=selected, expected_episodes=expected_episodes)
-    if any(valid_result_path(output_dir, suite, task, expected_episodes) is None
-           for suite, task in selected):
+        summarize()
+    if any(read_episode(output_dir, job) is None for job in pending):
         raise RuntimeError(f"LIBERO evaluation incomplete; inspect {output_dir}")
 
 
@@ -178,13 +181,25 @@ def main(cfg: DictConfig) -> None:
         create_task_file(
             task_file, list(cfg.MULTIRUN.task_suite_names), None if ids is None else list(ids)
         )
+        count = int(cfg.EVALUATION.num_trials)
+        if not 1 <= count <= 50:
+            raise ValueError("LIBERO supports between 1 and 50 published initial states per task.")
+        groups = {}
+        for row in _read_task_lines(task_file):
+            suite, task_id = row.split(",")
+            task_id = int(task_id)
+            groups[suite, task_id] = list(episode_jobs(
+                {"suite": suite, "task_id": task_id}, count,
+                get_max_steps(suite, cfg.EVALUATION.get("max_steps")), "roboscope-libero",
+            ))
+        prepare_episodes(output_dir, (job for group in groups.values() for job in group))
         OmegaConf.save(cfg, output_dir / "manager_config.yaml")
         if bool(cfg.MULTIRUN.get("create_only", False)):
             return
         task_choice = HydraConfig.get().runtime.choices.get("task")
         if not task_choice:
             raise ValueError("Hydra task choice is empty.")
-        run_evaluation(cfg, task_file, str(task_choice), output_dir)
+        run_evaluation(cfg, groups, str(task_choice), output_dir)
 
 
 if __name__ == "__main__":

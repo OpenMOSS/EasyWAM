@@ -33,9 +33,9 @@ EVALUATION:
   torch_compile_dynamic: false
   torch_compile_options: {}
 
+  chunk_camera_rendering: false
+  env_seed: 7
   num_steps_wait: 10
-  max_steps: null
-  require_unique_initial_states: true
   replan_steps: 10
   binarize_gripper: true
   use_action_ensembler: false
@@ -62,7 +62,6 @@ MULTIRUN:
     - position
     - semantic
     - task
-    - environment
   task_ids: null
   num_gpus: 4
   gpu_ids: null

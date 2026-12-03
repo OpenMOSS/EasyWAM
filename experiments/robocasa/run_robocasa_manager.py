@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,16 +17,24 @@ WORKER_ENTRY = PROJECT_ROOT / "experiments" / "robocasa" / "eval_robocasa_worker
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiments.render_backend import (  # noqa: E402
-    configure_mujoco_worker_env,
-)
-from experiments.robocasa.robocasa_utils import load_official_jobs, write_environment_metadata  # noqa: E402
-from experiments.robocasa.result_utils import summarize_results, valid_result_path  # noqa: E402
 from experiments.rollout_pool import (
     build_pool_slots,
+    configure_egl_worker_env,
     evaluation_directory,
     resolve_gpu_ids,
     run_worker_pools,
+)
+from experiments.robocasa.result_utils import summarize_results, task_result_path
+from experiments.robocasa.robocasa_utils import (
+    CONSTRUCTOR_SEED, EPISODES_PER_TASK, NATIVE_ENVS, PROTOCOL_VERSION,
+    ROLLOUT_LABEL_BASE, SCENE_SPLIT, TASKS, TASKS_BY_NAME,
+)
+from experiments.result_io import (
+    aggregate_episodes,
+    episode_jobs,
+    prepare_episodes,
+    read_episode,
+    write_jsonl,
 )
 
 
@@ -50,25 +59,34 @@ def _is_blocked_override(raw: str) -> bool:
 
 def run_evaluation(
     cfg: DictConfig,
-    jobs: list[tuple[str, str]],
+    tasks: dict,
     task_choice: str,
     output_dir: Path,
 ) -> None:
     split = str(cfg.EVALUATION.split)
     expected_episodes = int(cfg.EVALUATION.num_trials)
-    pending = [
-        f"{task_set},{task_name}"
-        for task_set, task_name in jobs
-        if valid_result_path(
-            output_dir, task_set, task_name, split, expected_episodes
-        )
-        is None
-    ]
-    print(f"Completed tasks: {len(jobs) - len(pending)}; pending tasks: {len(pending)}")
+    pending = []
+    completed = 0
+    for group in tasks.values():
+        missing = sum(read_episode(output_dir, episode) is None for episode in group)
+        if missing:
+            # Recreate the entire task's reset history after interruption.
+            pending.append([group[start:start + NATIVE_ENVS]
+                            for start in range(0, len(group), NATIVE_ENVS)])
+        completed += len(group) - missing
+
+    def summarize():
+        for (task_set, task_name), group in tasks.items():
+            aggregate_episodes(
+                output_dir, group, task_result_path(output_dir, task_set, task_name),
+                {"task_set": task_set, "task_name": task_name, "split": split},
+            )
+        summarize_results(output_dir, tasks, split=split, expected_episodes=expected_episodes)
+
+    total = len(tasks) * expected_episodes
+    print(f"Completed episodes: {completed}; pending episodes: {total - completed}")
     if not pending:
-        summarize_results(
-            output_dir, jobs, split=split, expected_episodes=expected_episodes
-        )
+        summarize()
         return
 
     num_gpus = int(cfg.MULTIRUN.num_gpus)
@@ -82,17 +100,20 @@ def run_evaluation(
         raise ValueError(
             "inference_batch_size must be positive."
         )
+    envs_per_gpu = int(cfg.MULTIRUN.sim_envs_per_gpu)
+    if envs_per_gpu < NATIVE_ENVS or envs_per_gpu % NATIVE_ENVS:
+        raise ValueError(f"MULTIRUN.sim_envs_per_gpu must be a positive multiple of {NATIVE_ENVS}.")
     slots, env_slots = build_pool_slots(
         gpu_ids, workers_per_gpu=workers_per_gpu,
-        sim_envs_per_gpu=cfg.MULTIRUN.sim_envs_per_gpu, pending_jobs=len(pending),
+        sim_envs_per_gpu=envs_per_gpu // NATIVE_ENVS, pending_jobs=len(pending),
     )
 
     worker_dir = output_dir / "workers"
     log_dir = output_dir / "logs"
     worker_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
-    shared_task_path = worker_dir / "pending_tasks.csv"
-    shared_task_path.write_text("\n".join(pending) + "\n", encoding="utf-8")
+    shared_task_path = worker_dir / "pending_groups.jsonl"
+    write_jsonl(shared_task_path, pending)
 
     extra = [
         value
@@ -127,15 +148,12 @@ def run_evaluation(
             specs.append((command, PROJECT_ROOT, env))
         run_worker_pools(
             specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir,
-            configure_render=configure_mujoco_worker_env,
+            configure_render=configure_egl_worker_env,
         )
     finally:
-        summarize_results(
-            output_dir, jobs, split=split, expected_episodes=expected_episodes
-        )
+        summarize()
 
-    if any(valid_result_path(output_dir, task_set, task_name, split, expected_episodes) is None
-           for task_set, task_name in jobs):
+    if any(read_episode(output_dir, job) is None for group in tasks.values() for job in group):
         raise RuntimeError(f"RoboCasa evaluation incomplete; inspect {output_dir}")
 
 
@@ -152,9 +170,16 @@ def main(cfg: DictConfig) -> None:
     ).resolve()
     with evaluation_directory(output_dir, cfg):
         output_dir.mkdir(parents=True, exist_ok=True)
-        robocasa_root = Path(str(cfg.EVALUATION.robocasa_root)).expanduser().resolve()
-        task_sets = [str(value) for value in cfg.MULTIRUN.task_sets]
-        jobs, _ = load_official_jobs(task_sets, robocasa_root)
+        task_sets = list(cfg.MULTIRUN.task_sets)
+        if (not task_sets or len(set(task_sets)) != len(task_sets)
+                or set(task_sets) - {task.split for task in TASKS}):
+            raise ValueError("Select distinct RoboCasa365 task sets.")
+        jobs = [(task.split, task.name) for task in TASKS if task.split in task_sets]
+        count = int(cfg.EVALUATION.num_trials)
+        if not NATIVE_ENVS <= count <= EPISODES_PER_TASK or count % NATIVE_ENVS:
+            raise ValueError(f"EVALUATION.num_trials must be a multiple of {NATIVE_ENVS} up to {EPISODES_PER_TASK}.")
+        if cfg.EVALUATION.split != SCENE_SPLIT:
+            raise ValueError(f"RoboCasa365 requires the {SCENE_SPLIT} scene split.")
         requested_task = cfg.EVALUATION.get("task_name")
         if requested_task:
             jobs = [job for job in jobs if job[1] == str(requested_task)]
@@ -169,16 +194,36 @@ def main(cfg: DictConfig) -> None:
             else output_dir / "tasks.csv"
         )
         create_task_file(task_file, jobs)
+        tasks = {}
+        for task_set, task_name in jobs:
+            episodes = list(episode_jobs(
+                {"task_set": task_set, "task_name": task_name, "split": SCENE_SPLIT},
+                count, TASKS_BY_NAME[task_name].horizon, PROTOCOL_VERSION,
+            ))
+            for job in episodes:
+                index = job["episode_id"]
+                job.update(
+                    slot=index % NATIVE_ENVS,
+                    stream_episode=index // NATIVE_ENVS,
+                    constructor_seed=CONSTRUCTOR_SEED + index % NATIVE_ENVS,
+                    rollout_label=ROLLOUT_LABEL_BASE + index,
+                )
+            tasks[task_set, task_name] = episodes
+        prepare_episodes(output_dir, (job for group in tasks.values() for job in group))
         OmegaConf.save(cfg, output_dir / "manager_config.yaml")
-        write_environment_metadata(
-            output_dir / "robocasa_environment.json", robocasa_root
-        )
         if bool(cfg.MULTIRUN.get("create_only", False)):
             return
+        runtime = Path(str(cfg.EVALUATION.robocasa_runtime)).expanduser().resolve()
+        environment = dict(os.environ, MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl")
+        environment.pop("PYTHONPATH", None)
+        subprocess.run(
+            [str(runtime / "env/bin/python"), str(WORKER_ENTRY.with_name("simulator.py")), "--verify"],
+            env=environment, check=True,
+        )
         task_choice = HydraConfig.get().runtime.choices.get("task")
         if not task_choice:
             raise ValueError("Hydra task choice is empty.")
-        run_evaluation(cfg, jobs, str(task_choice), output_dir)
+        run_evaluation(cfg, tasks, str(task_choice), output_dir)
 
 
 if __name__ == "__main__":

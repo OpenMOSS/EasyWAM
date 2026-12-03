@@ -42,7 +42,7 @@ def _stop(process):
 
 
 def _wait_ready(process, url, timeout):
-    from experiments.vlabench.transport import PolicyClient
+    from experiments.vlabench.vlabench_utils import PolicyClient
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -189,7 +189,7 @@ def _run_locked(cfg, output, root, jobs, upstream):
             env = os.environ.copy()
             env.update(CUDA_VISIBLE_DEVICES="" if cpu_mode else str(slot.gpu_id),
                        PYTHONUNBUFFERED="1")
-            process = subprocess.Popen([sys.executable, str(ROOT / "experiments/vlabench/policy_server.py"),
+            process = subprocess.Popen([sys.executable, str(ROOT / "experiments/vlabench/policy.py"),
                                         "--config", str(config_path), "--port", str(port)],
                                        cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
             processes.append(process)

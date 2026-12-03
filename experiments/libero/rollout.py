@@ -1,8 +1,12 @@
+"""Shared rollout implementation for LIBERO, LIBERO-Plus, and LIBERO-Pro."""
+
 import inspect
 import logging
+import math
 import os
 import sys
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -22,19 +26,8 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from experiments.image_utils import center_crop_resize as _center_crop_resize, rgb_to_tensor
+from experiments.image_utils import center_crop_resize as _center_crop_resize
 
-from experiments.libero.libero_utils import (
-    ActionEnsembler,
-    LIBERO_ENV_RESOLUTION,
-    get_libero_dummy_action,
-    get_libero_env,
-    get_libero_image,
-    invert_gripper_action,
-    quat2axisangle,
-    save_prediction_video,
-    save_rollout_video,
-)
 from data.lerobot.processors.wam_processor import WAMProcessor
 from data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from data.lerobot.prompts import DEFAULT_PROMPT
@@ -139,8 +132,6 @@ def _obs_to_model_input(
     processor: WAMProcessor,
     width: int,
     height: int,
-    device: str,
-    dtype: torch.dtype,
 ):
     imgs = get_libero_image(obs)
     image_meta = processor.shape_meta["images"]
@@ -185,11 +176,8 @@ def _obs_to_model_input(
         f"shape_meta.images={image_shapes}, concat_multi_camera={concatenation}."
     )
 
-    x = rgb_to_tensor(rgb, device=device, dtype=dtype)
-
     proprio = _normalize_proprio(_extract_sim_state(obs), processor)
-
-    return x, proprio, imgs
+    return rgb, proprio, imgs
 
 
 def _extract_sim_state(obs: dict) -> np.ndarray:
@@ -327,18 +315,16 @@ def _predict_action_chunk(
         num_inference_steps = int(num_inference_steps_cfg)
     prompt_template = DEFAULT_PROMPT
     prompt = prompt_template.format(task=task_description)
-    image, proprio, imgs = _obs_to_model_input(
+    rgb, proprio, imgs = _obs_to_model_input(
         obs,
         cfg=cfg,
         processor=processor,
         width=input_w,
         height=input_h,
-        device="cpu",
-        dtype=torch.float32,
     )
 
     infer_kwargs = {
-        "input_image": image,
+        "input_rgb": rgb,
         "action_horizon": action_horizon,
         "negative_prompt": str(cfg.EVALUATION.get("negative_prompt", "")),
         "text_cfg_scale": float(cfg.EVALUATION.get("text_cfg_scale", 1.0)),
@@ -386,25 +372,187 @@ def _predict_action_chunk(
     return action, imgs, predicted_future_frames
 
 
-def _get_max_steps(
-    task_suite_name: str,
-    configured_max_steps: Optional[int] = None,
-) -> int:
-    if configured_max_steps is not None:
-        max_steps = int(configured_max_steps)
-        if max_steps <= 0:
-            raise ValueError(f"EVALUATION.max_steps must be positive, got {max_steps}")
-        return max_steps
-    suite_steps = {
-        "libero_spatial": 400,
-        "libero_object": 400,
-        "libero_goal": 400,
-        "libero_10": 700,
-        "libero_90": 700,
+DATE_TIME = time.strftime("%Y_%m_%d-%H_%M_%S")
+LIBERO_ENV_RESOLUTION = 256
+
+
+def get_libero_dummy_action():
+    """Get dummy/no-op action, used to roll out the simulation while the robot does nothing."""
+    return [0, 0, 0, 0, 0, 0, -1]
+
+def get_libero_image(obs):
+    """Extracts image from observations and preprocesses it."""
+    img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
+    # IMPORTANT: rotate 180 degrees to match train preprocessing
+
+    # [yc] wrist image
+    wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
+    # IMPORTANT: rotate 180 degrees to match train preprocessing
+
+    return {
+        "image": img,
+        "wrist_image": wrist_img
     }
-    if task_suite_name not in suite_steps:
-        raise ValueError(f"Unknown task suite: {task_suite_name}")
-    return suite_steps[task_suite_name]
+
+def save_rollout_video(rollout_dir, rollout_images, idx, success, task_description, log_file=None, fps=24):
+    """Saves an MP4 replay of an episode."""
+    processed_task_description = task_description.lower().replace(" ", "_").replace("\n", "_").replace(".", "_")[:50]
+    mp4_path = f"{rollout_dir}/{DATE_TIME}--episode={idx}--success={success}--task={processed_task_description}.mp4"
+    import imageio
+    from PIL import Image, ImageDraw
+
+    video_writer = imageio.get_writer(mp4_path, fps=fps)
+    for img in rollout_images:
+        if isinstance(img, dict):
+            image = []
+            for key, value in img.items():
+                value_array = np.array(value) if isinstance(value, Image.Image) else value.copy()
+                pil_img = Image.fromarray(value_array)
+                draw = ImageDraw.Draw(pil_img)
+                draw.text((10, 10), f"{key}", fill=(255, 255, 255))
+                image.append(np.array(pil_img))
+            frame = np.concatenate(image, axis=1)
+        elif isinstance(img, Image.Image):
+            frame = np.array(img.convert("RGB"))
+        else:
+            frame = np.array(img)
+        video_writer.append_data(frame)
+    video_writer.close()
+    print(f"Saved rollout MP4 at path {mp4_path}")
+    if log_file is not None:
+        log_file.write(f"Saved rollout MP4 at path {mp4_path}\n")
+    return mp4_path
+
+
+def save_prediction_video(
+    rollout_dir,
+    gt_frames,
+    pred_frames,
+    idx,
+    replan_idx,
+    success,
+    task_description,
+    log_file=None,
+    fps=8,
+):
+    """Saves an MP4 comparison of ground-truth and predicted future frames for one replanning clip."""
+    from PIL import Image, ImageDraw
+
+    num_frames = min(len(gt_frames), len(pred_frames))
+    if num_frames <= 0:
+        raise ValueError("Cannot save prediction video with empty GT/pred frame lists.")
+
+    stitched_frames = []
+    for gt_frame, pred_frame in zip(gt_frames[:num_frames], pred_frames[:num_frames]):
+        if isinstance(gt_frame, dict):
+            gt_images = []
+            for value in gt_frame.values():
+                value_array = np.array(value) if isinstance(value, Image.Image) else value.copy()
+                gt_images.append(value_array)
+            gt_image = np.concatenate(gt_images, axis=1)
+        elif isinstance(gt_frame, Image.Image):
+            gt_image = np.array(gt_frame.convert("RGB"))
+        else:
+            gt_image = np.array(gt_frame)
+
+        if isinstance(pred_frame, Image.Image):
+            pred_image = np.array(pred_frame.convert("RGB"))
+        else:
+            pred_image = np.array(pred_frame)
+
+        target_h, target_w = pred_image.shape[:2]
+        if gt_image.shape[:2] != (target_h, target_w):
+            gt_image = np.array(
+                Image.fromarray(gt_image).resize((target_w, target_h), resample=Image.BILINEAR)
+            )
+
+        gt_pil = Image.fromarray(gt_image)
+        ImageDraw.Draw(gt_pil).text((10, 10), "gt", fill=(255, 255, 255))
+        pred_pil = Image.fromarray(pred_image)
+        ImageDraw.Draw(pred_pil).text((10, 10), "pred", fill=(255, 255, 255))
+        stitched_frames.append(
+            Image.fromarray(np.concatenate([np.array(pred_pil), np.array(gt_pil)], axis=0))
+        )
+
+    processed_task_description = task_description.lower().replace(" ", "_").replace("\n", "_").replace(".", "_")[:50]
+    try:
+        replan_tag = f"{int(replan_idx):04d}"
+    except (TypeError, ValueError):
+        replan_tag = str(replan_idx)
+    mp4_path = (
+        f"{rollout_dir}/{DATE_TIME}--episode={idx}--success={success}"
+        f"--task={processed_task_description}--replan={replan_tag}--gt-pred.mp4"
+    )
+    from utils.video_io import save_mp4
+
+    save_mp4(stitched_frames, mp4_path, fps=fps)
+    print(f"Saved predicted future comparison MP4 at path {mp4_path}")
+    if log_file is not None:
+        log_file.write(f"Saved predicted future comparison MP4 at path {mp4_path}\n")
+    return mp4_path
+
+def quat2axisangle(quat):
+    """
+    Copied from robosuite: https://github.com/ARISE-Initiative/robosuite/blob/eafb81f54ffc104f905ee48a16bb15f059176ad3/robosuite/utils/transform_utils.py#L490C1-L512C55
+
+    Converts quaternion to axis-angle format.
+    Returns a unit vector direction scaled by its angle in radians.
+
+    Args:
+        quat (np.array): (x,y,z,w) vec4 float angles
+
+    Returns:
+        np.array: (ax,ay,az) axis-angle exponential coordinates
+    """
+    # clip quaternion
+    if quat[3] > 1.0:
+        quat[3] = 1.0
+    elif quat[3] < -1.0:
+        quat[3] = -1.0
+
+    den = np.sqrt(1.0 - quat[3] * quat[3])
+    if math.isclose(den, 0.0):
+        # This is (close to) a zero degree rotation, immediately return
+        return np.zeros(3)
+
+    return (quat[:3] * 2.0 * math.acos(quat[3])) / den
+
+def invert_gripper_action(action):
+    """
+    Flips the sign of the gripper action (last dimension of action vector).
+    This is necessary for some environments where -1 = open, +1 = close, since
+    the RLDS dataloader aligns gripper actions such that 0 = close, 1 = open.
+    """
+    action[..., -1] = action[..., -1] * -1.0
+    return action
+
+
+class ActionEnsembler:
+    def __init__(self):
+        self.action_cache = defaultdict(list)
+
+    def reset(self):
+        self.action_cache.clear()
+
+    def add_actions(self, action_chunk: np.ndarray, start_timestamp: int):
+        horizon, action_dim = action_chunk.shape
+
+        for i in range(horizon):
+            target_ts = start_timestamp + i
+            self.action_cache[target_ts].append(action_chunk[i, :])
+
+    def get_action(self, timestamp: int) -> np.ndarray:
+        if timestamp not in self.action_cache:
+            raise ValueError(f"No actions cached for timestamp {timestamp}")
+        preds = self.action_cache[timestamp]
+        stacked_preds = np.stack(preds, axis=0)
+        averaged_action = np.mean(stacked_preds, axis=0)
+        return averaged_action
+
+    def _cleanup(self, current_timestamp: int):
+        keys_to_delete = [ts for ts in self.action_cache.keys() if ts < current_timestamp]
+        for ts in keys_to_delete:
+            del self.action_cache[ts]
 
 
 def _get_video_mode(cfg: DictConfig) -> str:
@@ -430,11 +578,8 @@ def run_single_episode(
     input_w: int,
     input_h: int,
     timing: dict[str, float],
-) -> tuple[bool, list, list[dict[str, Any]], Optional[float]]:
-    max_steps = _get_max_steps(
-        cfg.EVALUATION.task_suite_name,
-        cfg.EVALUATION.get("max_steps"),
-    )
+) -> tuple[bool, str, int, list, list[dict[str, Any]], Optional[float]]:
+    max_steps = int(cfg.EVALUATION.max_steps)
     replan_steps = int(cfg.EVALUATION.get("replan_steps", 5))
     num_steps_wait = int(cfg.EVALUATION.get("num_steps_wait", 5))
     use_action_ensembler = bool(cfg.EVALUATION.get("use_action_ensembler", False))
@@ -443,8 +588,11 @@ def run_single_episode(
     capture_steps = set(_get_future_frame_capture_steps(cfg)[1:])
 
     sim_started = time.perf_counter()
-    env.reset()
-    obs = env.set_init_state(initial_state)
+    obs, done, terminated = env.start_episode(
+        initial_state, [get_libero_dummy_action()] * num_steps_wait,
+        gate_enabled=bool(cfg.EVALUATION.chunk_camera_rendering)
+        and not collect_rollout_video and not visualize_future_video,
+    )
     timing["simulation_seconds"] += time.perf_counter() - sim_started
     if use_action_ensembler:
         ensembler = ActionEnsembler()
@@ -459,21 +607,13 @@ def run_single_episode(
     current_replan_idx = -1
 
     t = 0
-    done = False
     pbar = tqdm(
-        total=max_steps + num_steps_wait,
+        total=max_steps,
         desc=f"Episode {episode_idx + 1}",
         disable=not bool(cfg.EVALUATION.get("progress", True)),
     )
-    while t < max_steps + num_steps_wait:
+    while t < max_steps and not (done or terminated):
         pbar.update(1)
-        if t < num_steps_wait:
-            sim_started = time.perf_counter()
-            obs, _, done, _ = env.step(get_libero_dummy_action())
-            timing["simulation_seconds"] += time.perf_counter() - sim_started
-            t += 1
-            continue
-
         if len(pending_actions) == 0:
             action_chunk, imgs, predicted_future_frames = _predict_action_chunk(
                 obs=obs,
@@ -510,19 +650,20 @@ def run_single_episode(
 
         sim_started = time.perf_counter()
         if not collect_rollout_video and not visualize_future_video:
-            actions = pending_actions[:max_steps + num_steps_wait - t]
-            obs, done, executed = env.step_chunk(actions)
+            actions = pending_actions[:max_steps - t]
+            obs, done, executed, terminated = env.step_chunk(actions)
             pbar.update(executed - 1)
             t += executed - 1
             del pending_actions[:executed]
         else:
-            obs, _, done, _ = env.step(pending_actions.pop(0))
+            obs, _, done, info = env.step(pending_actions.pop(0))
+            terminated = info["_evaluation_terminated"]
         timing["simulation_seconds"] += time.perf_counter() - sim_started
         if visualize_future_video and current_predicted_future_clip is not None:
             current_replan_step += 1
             if current_replan_step in capture_steps:
                 current_predicted_future_clip["gt_frames"].append(get_libero_image(obs))
-            if done or len(pending_actions) == 0:
+            if done or terminated or not pending_actions or t + 1 == max_steps:
                 expected_frame_count = 1 + sum(
                     1 for capture_step in capture_steps if capture_step <= current_replan_step
                 )
@@ -568,20 +709,23 @@ def run_single_episode(
                     episode_future_clip_psnr.append(clip_psnr)
                 predicted_future_video_clips.append(current_predicted_future_clip)
                 current_predicted_future_clip = None
-        if done:
-            break
         t += 1
+        if done or terminated:
+            break
     pbar.close()
 
     episode_mean_psnr = (
         float(np.mean(episode_future_clip_psnr)) if len(episode_future_clip_psnr) > 0 else None
     )
-    return bool(done), replay_images, predicted_future_video_clips, episode_mean_psnr
+    reason = "success" if done else "simulator_done" if terminated else "horizon"
+    return bool(done), reason, t, replay_images, predicted_future_video_clips, episode_mean_psnr
 
 
-def run_single_task(
-    task,
-    initial_states,
+def evaluate_episode(
+    env,
+    task_description,
+    initial_state,
+    trial_idx,
     model: RemotePolicy,
     processor: WAMProcessor,
     cfg: DictConfig,
@@ -598,124 +742,72 @@ def run_single_task(
         "inference_seconds": 0.0,
         "simulation_seconds": 0.0,
     }
-    env_started = time.perf_counter()
-    env, task_description = get_libero_env(
-        task,
-        LIBERO_ENV_RESOLUTION,
-        cfg.get("seed"),
-        prompt_source=str(cfg.EVALUATION.get("prompt_source", "task_language")),
-    )
-    timing["environment_initialize_seconds"] = time.perf_counter() - env_started
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     video_mode = _get_video_mode(cfg)
-    results = {
-        "successes": 0,
-        "failure_episodes": [],
-        "success_episodes": [],
-        "task_description": task_description,
-    }
+    if video_mode != "none":
+        video_dir.mkdir(parents=True, exist_ok=True)
     if visualize_future_video:
-        results["episode_future_video_psnr"] = []
-        results["future_video_psnr_mean"] = None
-
-    if len(initial_states) == 0:
-        env.close()
-        raise ValueError(f"No initial states available for task {cfg.EVALUATION.task_id}.")
-
-    num_trials = int(cfg.EVALUATION.num_trials)
-    if bool(cfg.EVALUATION.get("require_unique_initial_states", False)) and len(
-        initial_states
-    ) < num_trials:
-        env.close()
-        raise ValueError(
-            f"Task {cfg.EVALUATION.task_suite_name}:{cfg.EVALUATION.task_id} has "
-            f"{len(initial_states)} initial states, but {num_trials} unique states are required."
+        predicted_video_dir.mkdir(parents=True, exist_ok=True)
+    success, termination, steps, replay_images, predicted_future_video_clips, episode_mean_psnr = run_single_episode(
+        env=env,
+        initial_state=initial_state,
+        task_description=task_description,
+        model=model,
+        processor=processor,
+        cfg=cfg,
+        episode_idx=trial_idx,
+        action_horizon=action_horizon,
+        input_w=input_w,
+        input_h=input_h,
+        timing=timing,
+    )
+    if video_mode == "all" or (video_mode == "failures" and not success):
+        save_rollout_video(
+            video_dir,
+            replay_images,
+            f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+            success=success,
+            task_description=task_description,
         )
-
-    try:
-        suite_name = str(cfg.EVALUATION.task_suite_name)
-        task_id = int(cfg.EVALUATION.task_id)
-        for trial_idx in range(num_trials):
-            trial_started = time.perf_counter()
-            logging.info(
-                "[%s:%d] Trial %d/%d started",
-                suite_name, task_id, trial_idx + 1, num_trials,
+    if visualize_future_video:
+        if len(predicted_future_video_clips) == 0:
+            logging.warning(
+                "No predicted future frames collected for task %s trial %s.",
+                cfg.EVALUATION.task_id,
+                trial_idx,
             )
-            initial_state = initial_states[trial_idx % len(initial_states)]
-            success, replay_images, predicted_future_video_clips, episode_mean_psnr = run_single_episode(
-                env=env,
-                initial_state=initial_state,
-                task_description=task_description,
-                model=model,
-                processor=processor,
-                cfg=cfg,
-                episode_idx=trial_idx,
-                action_horizon=action_horizon,
-                input_w=input_w,
-                input_h=input_h,
-                timing=timing,
-            )
-            if success:
-                results["successes"] += 1
-                results["success_episodes"].append(trial_idx)
-            else:
-                results["failure_episodes"].append(trial_idx)
-            logging.info(
-                "[%s:%d] Trial %d/%d completed: success=%s cumulative=%d/%d duration=%.2fs",
-                suite_name, task_id, trial_idx + 1, num_trials, success,
-                results["successes"], trial_idx + 1,
-                time.perf_counter() - trial_started,
-            )
-            if visualize_future_video:
-                results["episode_future_video_psnr"].append(episode_mean_psnr)
-
-            if video_mode == "all" or (video_mode == "failures" and not success):
-                save_rollout_video(
-                    video_dir,
-                    replay_images,
+        else:
+            all_gt_frames = []
+            all_pred_frames = []
+            for clip in predicted_future_video_clips:
+                all_gt_frames.extend(clip["gt_frames"])
+                all_pred_frames.extend(clip["pred_frames"])
+                save_prediction_video(
+                    predicted_video_dir,
+                    clip["gt_frames"],
+                    clip["pred_frames"],
                     f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+                    clip["replan_idx"],
                     success=success,
                     task_description=task_description,
                 )
-            if visualize_future_video:
-                if len(predicted_future_video_clips) == 0:
-                    logging.warning(
-                        "No predicted future frames collected for task %s trial %s.",
-                        cfg.EVALUATION.task_id,
-                        trial_idx,
-                    )
-                else:
-                    all_gt_frames = []
-                    all_pred_frames = []
-                    for clip in predicted_future_video_clips:
-                        all_gt_frames.extend(clip["gt_frames"])
-                        all_pred_frames.extend(clip["pred_frames"])
-                        save_prediction_video(
-                            predicted_video_dir,
-                            clip["gt_frames"],
-                            clip["pred_frames"],
-                            f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
-                            clip["replan_idx"],
-                            success=success,
-                            task_description=task_description,
-                        )
-                    save_prediction_video(
-                        predicted_video_dir,
-                        all_gt_frames,
-                        all_pred_frames,
-                        f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
-                        "all",
-                        success=success,
-                        task_description=task_description,
-                    )
-    finally:
-        env.close()
+            save_prediction_video(
+                predicted_video_dir,
+                all_gt_frames,
+                all_pred_frames,
+                f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+                "all",
+                success=success,
+                task_description=task_description,
+            )
 
-    if visualize_future_video:
-        valid_episode_psnr = [x for x in results["episode_future_video_psnr"] if x is not None]
-        if len(valid_episode_psnr) > 0:
-            results["future_video_psnr_mean"] = float(np.mean(valid_episode_psnr))
-
+    results = {
+        "success": success,
+        "termination": termination,
+        "steps": steps,
+        "task_description": task_description,
+        "future_video_psnr_mean": episode_mean_psnr,
+    }
     if bool(cfg.EVALUATION.get("timing_enabled", False)):
         results["timing"] = timing
     return results
@@ -775,66 +867,24 @@ def build_eval_runtime(cfg: DictConfig, *, load_model: bool = True) -> LiberoEva
     )
 
 
-def evaluate_task_with_runtime(
-    cfg: DictConfig,
-    runtime: LiberoEvalRuntime,
-    *,
-    task_suite,
-    result_metadata: Optional[dict[str, Any]] = None,
-) -> dict[str, Any]:
-    start_time = time.time()
-    suite_name = str(cfg.EVALUATION.task_suite_name)
+def open_task_environment(cfg, task, create_env):
+    return create_env(
+        task, LIBERO_ENV_RESOLUTION, int(cfg.EVALUATION.env_seed),
+        prompt_source=str(cfg.EVALUATION.prompt_source),
+    )
+
+
+def evaluate_task_episode(cfg, runtime, *, initial_states, episode_id, env, task_description):
+    started = time.perf_counter()
+    suite = str(cfg.EVALUATION.task_suite_name)
     task_id = int(cfg.EVALUATION.task_id)
-
-    video_mode = _get_video_mode(cfg)
-    local_log_dir = Path(cfg.EVALUATION.output_dir)
-    video_dir = local_log_dir / suite_name / "videos"
-    if video_mode != "none":
-        video_dir.mkdir(parents=True, exist_ok=True)
-    predicted_video_dir = local_log_dir / suite_name / "predicted_videos"
-    if bool(cfg.EVALUATION.get("visualize_future_video", False)):
-        predicted_video_dir.mkdir(parents=True, exist_ok=True)
-
-    task = task_suite.get_task(task_id)
-    initial_states = task_suite.get_task_init_states(task_id)
-    logging.info(
-        "Task started: suite=%s task_id=%d name=%s trials=%d",
-        suite_name, task_id, getattr(task, "name", None), int(cfg.EVALUATION.num_trials),
+    if not 0 <= episode_id < len(initial_states):
+        raise ValueError(f"{suite}:{task_id} lacks published initial state {episode_id}.")
+    directory = Path(cfg.EVALUATION.output_dir) / suite
+    result = evaluate_episode(
+        env, task_description, initial_states[episode_id], episode_id, runtime.model, runtime.processor,
+        cfg, directory / "videos", directory / "predicted_videos",
+        action_horizon=runtime.action_horizon, input_w=runtime.input_w, input_h=runtime.input_h,
     )
-
-    results: dict[str, Any] = {
-        "task_suite": suite_name,
-        "task_id": task_id,
-        "task_name": getattr(task, "name", None),
-        "task_description": None,
-        "successes": 0,
-        "total_episodes": int(cfg.EVALUATION.num_trials),
-        "gpu_id": cfg.gpu_id,
-        "success_episodes": [],
-        "failure_episodes": [],
-        "start_time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "duration": 0,
-    }
-    if result_metadata:
-        results.update(result_metadata)
-
-    task_results = run_single_task(
-        task=task,
-        initial_states=initial_states,
-        model=runtime.model,
-        processor=runtime.processor,
-        cfg=cfg,
-        video_dir=video_dir,
-        predicted_video_dir=predicted_video_dir,
-        action_horizon=runtime.action_horizon,
-        input_w=runtime.input_w,
-        input_h=runtime.input_h,
-    )
-    results.update(task_results)
-    results["duration"] = time.time() - start_time
-    logging.info(
-        "Task completed: suite=%s task_id=%d successes=%d/%d duration=%.2fs",
-        suite_name, task_id, results["successes"], results["total_episodes"],
-        results["duration"],
-    )
-    return results
+    result["duration"] = time.perf_counter() - started
+    return result

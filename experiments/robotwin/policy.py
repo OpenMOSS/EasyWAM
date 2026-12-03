@@ -1,14 +1,13 @@
-"""Dual-arm EasyWAM policy for the RoboTwin XPolicyLab server."""
+"""Dual-arm EasyWAM policy for RoboTwin."""
 
 import inspect
 import logging
+import os
+import signal
+import socketserver
 import sys
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
@@ -26,6 +25,7 @@ if str(SRC_ROOT) not in sys.path:
 from data.lerobot.processors.wam_processor import WAMProcessor
 from data.lerobot.prompts import DEFAULT_PROMPT
 from data.lerobot.utils.normalizer import load_dataset_stats_from_json
+from experiments.local_policy import receive, send
 from experiments.batched_inference import DynamicInferenceBatcher
 from experiments.image_utils import (
     concatenate_head_and_wrists,
@@ -35,15 +35,6 @@ from experiments.image_utils import (
 from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class _PolicySession:
-    observation: Optional[Dict[str, Any]] = None
-    batch_observations: Dict[int, Dict[str, Any]] = field(default_factory=dict)
-    timing: Dict[str, float] = field(
-        default_factory=lambda: {"prompt_encode_s": 0.0, "infer_s": 0.0, "sim_s": 0.0}
-    )
 
 
 def _normalize_mixed_precision(mixed_precision: str) -> str:
@@ -65,51 +56,7 @@ def _mixed_precision_to_model_dtype(mixed_precision: str) -> torch.dtype:
     return torch.bfloat16
 
 
-def _observation_instruction(observation: Dict[str, Any]) -> str:
-    value = observation.get("instruction", observation.get("instructions", ""))
-    if isinstance(value, (list, tuple)):
-        value = value[0] if value else ""
-    return str(value)
-
-
-def pack_xpolicylab_joint_state(observation: Dict[str, Any]) -> np.ndarray:
-    """Pack XPolicyLab dual-arm joint state in the joint-only dataset order."""
-    state = observation.get("state")
-    if not isinstance(state, dict):
-        raise KeyError("XPolicyLab observation is missing the 'state' mapping.")
-    keys = (
-        "left_arm_joint_state",
-        "left_ee_joint_state",
-        "right_arm_joint_state",
-        "right_ee_joint_state",
-    )
-    missing = [key for key in keys if key not in state]
-    if missing:
-        raise KeyError(f"XPolicyLab observation is missing state keys: {missing}")
-    vector = np.concatenate(
-        [np.asarray(state[key], dtype=np.float32).reshape(-1) for key in keys]
-    )
-    if vector.shape != (14,):
-        raise ValueError(f"Expected a 14-D joint state, got shape {vector.shape}.")
-    return vector
-
-
-def action_vector_to_xpolicylab(action: np.ndarray) -> Dict[str, Any]:
-    """Convert EasyWAM's 14-D action to XPolicyLab joint fields."""
-    vector = np.asarray(action, dtype=np.float32).reshape(-1)
-    if vector.shape != (14,):
-        raise ValueError(f"Expected a 14-D RoboTwin action, got shape {vector.shape}.")
-    fields: Dict[str, Any] = {
-        "left_arm_joint_state": vector[:6],
-        "left_ee_joint_state": vector[6:7],
-        "right_arm_joint_state": vector[7:13],
-        "right_ee_joint_state": vector[13:14],
-    }
-    fields["action_type"] = "joint"
-    return fields
-
-
-class XPolicyLabPolicy:
+class RoboTwinPolicy:
     def __init__(self, cfg: DictConfig) -> None:
         evaluation = cfg.EVALUATION
         multi = cfg.MULTIRUN
@@ -158,11 +105,6 @@ class XPolicyLabPolicy:
             wait_ms=float(multi.inference_batch_wait_ms),
             prompt_cache_size=int(multi.prompt_cache_size),
         )
-        self._batch_executor = ThreadPoolExecutor(max_workers=batch_size)
-
-        self._sessions: Dict[str, _PolicySession] = {}
-        self._sessions_lock = threading.Lock()
-
         logger.info(
             "Initialized RoboTwin policy | ckpt=%s | stats=%s | horizon=%d | replan=%d",
             checkpoint,
@@ -199,30 +141,13 @@ class XPolicyLabPolicy:
         denorm = normalizer.backward(action.unsqueeze(0).to(dtype=torch.float32, device="cpu"))
         return denorm.numpy()
 
-    def _build_image_tensor(self, observation: Dict[str, Any]) -> torch.Tensor:
-        vision = observation.get("vision")
-        if not isinstance(vision, dict):
-            raise KeyError("XPolicyLab observation is missing the 'vision' mapping.")
-
-        def camera_rgb(name: str) -> np.ndarray:
-            camera = vision.get(name)
-            if not isinstance(camera, dict) or "color" not in camera:
-                raise KeyError(f"XPolicyLab observation is missing vision.{name}.color.")
-            return np.asarray(camera["color"], dtype=np.uint8)
-
-        head = _resize_rgb(camera_rgb("cam_head"), (320, 256))
-        left = _resize_rgb(camera_rgb("cam_left_wrist"), (160, 128))
-        right = _resize_rgb(camera_rgb("cam_right_wrist"), (160, 128))
-        image = concatenate_head_and_wrists(head, left, right)
-        return rgb_to_tensor(image)
-
-    def _infer_action_chunk(
-        self, observation: Dict[str, Any], instruction: str, session: _PolicySession
-    ) -> np.ndarray:
-        image_tensor = self._build_image_tensor(observation)
-        state_vector = pack_xpolicylab_joint_state(observation)
-        proprio = self._normalize_state(state_vector)
-
+    def predict(self, features):
+        head = _resize_rgb(features["images.head"], (320, 256))
+        left = _resize_rgb(features["images.left_wrist"], (160, 128))
+        right = _resize_rgb(features["images.right_wrist"], (160, 128))
+        image_tensor = rgb_to_tensor(concatenate_head_and_wrists(head, left, right))
+        proprio = self._normalize_state(np.asarray(features["state.joints"], dtype=np.float32))
+        instruction = str(features["language.instruction"])
         prompt = DEFAULT_PROMPT.format(task=instruction)
         infer_kwargs = {
             "action_horizon": self.action_horizon,
@@ -240,84 +165,61 @@ class XPolicyLabPolicy:
             proprio=proprio, seed=self.seed, **infer_kwargs,
         )
         if self.timing_enabled:
-            prompt_seconds = float(pred.get("prompt_encode_seconds", 0.0))
-            session.timing["prompt_encode_s"] += prompt_seconds
-            session.timing["infer_s"] += max(0.0, time.perf_counter() - infer_t0 - prompt_seconds)
+            logger.info("RoboTwin inference took %.3fs", time.perf_counter() - infer_t0)
+        chunk = self._denormalize_action(pred["action"])[0][:self.replan_steps]
+        if chunk.ndim != 2 or chunk.shape[1] != 14 or not len(chunk) or not np.isfinite(chunk).all():
+            raise ValueError("RoboTwin requires a nonempty chunk of finite 14-D joint actions.")
+        # The native launcher accepts arm joints first and maps grippers into qpos.
+        return chunk[:, [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 6, 13]]
 
-        action_tensor = pred["action"]  # [T, D]
-        action_chunk = self._denormalize_action(action_tensor)[0]  # [T, D]
-        return action_chunk
-
-    def invoke(self, session_id: str, command: str, payload: Any = None) -> Any:
-        with self._sessions_lock:
-            session = self._sessions.setdefault(session_id, _PolicySession())
-        if command == "update_obs":
-            if not isinstance(payload, dict):
-                raise TypeError("update_obs expects one XPolicyLab observation mapping.")
-            session.observation = payload
-            return None
-        if command == "update_obs_batch":
-            if not isinstance(payload, list):
-                raise TypeError("update_obs_batch expects a list of observations.")
-            observations = {}
-            for observation in payload:
-                if not isinstance(observation, dict) or "env_idx" not in observation:
-                    raise TypeError("Each batch observation must contain env_idx.")
-                index = int(observation["env_idx"])
-                if index in observations:
-                    raise ValueError(f"Duplicate env_idx in batch: {index}")
-                observations[index] = observation
-            session.batch_observations = observations
-            return None
-        if command == "get_action":
-            if session.observation is None:
-                raise ValueError("get_action requires update_obs to be called first.")
-            instruction = _observation_instruction(session.observation)
-            action_chunk = self._infer_action_chunk(
-                session.observation, instruction, session
-            )
-            n_exec = min(self.replan_steps, action_chunk.shape[0])
-            return [
-                action_vector_to_xpolicylab(action_chunk[index])
-                for index in range(n_exec)
-            ]
-        if command == "get_action_batch":
-            if not isinstance(payload, list):
-                raise TypeError("get_action_batch expects a list of environment indices.")
-            indices = [int(index) for index in payload]
-            if len(set(indices)) != len(indices):
-                raise ValueError("get_action_batch contains duplicate environment indices.")
-            missing = [index for index in indices if index not in session.batch_observations]
-            if missing:
-                raise ValueError(f"Missing observations for environment indices: {missing}")
-
-            def infer(index: int) -> list[Dict[str, Any]]:
-                observation = session.batch_observations[index]
-                instruction = _observation_instruction(observation)
-                chunk = self._infer_action_chunk(observation, instruction, session)
-                return [
-                    action_vector_to_xpolicylab(chunk[step])
-                    for step in range(min(self.replan_steps, chunk.shape[0]))
-                ]
-
-            return list(self._batch_executor.map(infer, indices))
-        if command == "reset":
-            session.observation = None
-            session.batch_observations.clear()
-            session.timing = {"prompt_encode_s": 0.0, "infer_s": 0.0, "sim_s": 0.0}
-            return None
-        if command == "trial_end":
-            session.observation = None
-            session.batch_observations.clear()
-            return None
-        if command == "get_timing_rollout":
-            return {key: float(value) for key, value in session.timing.items()}
-        raise AttributeError(f"No policy command named {command!r}")
-
-    def close_session(self, session_id: str) -> None:
-        with self._sessions_lock:
-            self._sessions.pop(session_id, None)
-
-    def close(self) -> None:
-        self._batch_executor.shutdown(wait=True)
+    def close(self):
         self.batcher.close()
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        episode = None
+        while True:
+            try:
+                operation, payload = receive(self.rfile)
+            except EOFError:
+                return
+            try:
+                result = None
+                if operation == "reset":
+                    episode = payload["context"]["episode_id"]
+                elif operation == "end_episode" and episode == payload["episode_id"]:
+                    episode = None
+                elif operation == "act":
+                    observation = payload["observation"]
+                    if episode is None or observation["episode_id"] != episode:
+                        raise ValueError("Policy inference requires a matching reset.")
+                    result = {"action_chunk": {"actions": self.server.policy.predict(observation["features"])}}
+                else:
+                    raise ValueError(f"Unexpected RoboTwin operation {operation!r}.")
+            except Exception as error:
+                send(self.wfile, (False, f"{type(error).__name__}: {error}"))
+            else:
+                send(self.wfile, (True, result))
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
+def _exit_on_terminate(_signum, _frame):
+    raise SystemExit
+
+
+def serve(cfg):
+    signal.signal(signal.SIGTERM, _exit_on_terminate)
+    policy = RoboTwinPolicy(cfg)
+    endpoint = os.environ["EASYWAM_POLICY_ENDPOINT"]
+    try:
+        with Server(endpoint, Handler) as server:
+            server.policy = policy
+            Path(endpoint + ".ready").touch()
+            server.serve_forever()
+    finally:
+        policy.close()

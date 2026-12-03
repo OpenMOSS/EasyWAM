@@ -1,18 +1,82 @@
+# Copyright 2026 RoboScope Team
+# SPDX-License-Identifier: Apache-2.0
+
 """RoboDojo task discovery, configuration and launcher helpers."""
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from experiments.result_io import write_jsonl
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+TASK_EPISODES = {
+    'align_blocks': 50,
+    'arrange_largest_number': 25,
+    'arrange_largest_number_random': 25,
+    'build_tower': 50,
+    'classify_objects': 50,
+    'classify_objects_by_language': 50,
+    'cover_blocks': 50,
+    'deposit_coin': 50,
+    'fasten_screws': 50,
+    'fill_egg_holder': 50,
+    'fill_pen_holder': 50,
+    'fold_clothes': 25,
+    'fold_clothes_random': 25,
+    'general_pickup': 50,
+    'hang_mugs': 25,
+    'hang_mugs_random': 25,
+    'imitate_sorting_sequence': 50,
+    'insert_key': 50,
+    'insert_tubes': 50,
+    'make_kong': 50,
+    'make_toast': 25,
+    'make_toast_random': 25,
+    'match_and_pick_from_conveyor': 50,
+    'organize_table': 50,
+    'pack_objects_into_box': 25,
+    'pack_objects_into_box_random': 25,
+    'pick_from_conveyor_by_image': 50,
+    'play_Xylophone': 50,
+    'play_stacking_toy': 50,
+    'play_tic_tac_toe': 50,
+    'plug_in_charger': 50,
+    'pour_balls_into_vase': 50,
+    'pour_by_language': 50,
+    'pour_liquid_into_cup': 25,
+    'pour_liquid_into_cup_random': 25,
+    'press_by_number': 50,
+    'push_T': 25,
+    'push_T_random': 25,
+    'put_bottles_into_dustbin': 50,
+    'solve_equation': 50,
+    'sort_nesting_dolls_by_size': 25,
+    'sort_nesting_dolls_by_size_random': 25,
+    'stack_blocks': 25,
+    'stack_blocks_by_language': 50,
+    'stack_blocks_random': 25,
+    'stack_bowls': 25,
+    'stack_bowls_random': 25,
+    'store_laptop_and_headphones': 25,
+    'store_laptop_and_headphones_random': 25,
+    'store_tools_in_toolbox': 50,
+    'swap_T': 50,
+    'swap_blocks': 50,
+    'sweep_blocks': 25,
+    'sweep_blocks_random': 25,
+}
+
+BASE_TASKS = tuple(task for task in TASK_EPISODES if not task.endswith("_random"))
+RANDOM_TASKS = tuple(task for task in TASK_EPISODES if task.endswith("_random"))
+SUITES = {"arx_x5": BASE_TASKS, "arx_x5_randomized": RANDOM_TASKS}
 
 
 def _resolve_path(path_str: str, *, base: Path = PROJECT_ROOT) -> Path:
@@ -24,7 +88,6 @@ def validate_robodojo_root(root: Path, *, eval_script: str, env_cfg_type: str) -
     root = root.expanduser().resolve()
     required = (
         "scripts/internal/task_inventory.py",
-        "scripts/internal/summarize_result.py",
         eval_script,
         f"env_cfg/{env_cfg_type}.yml",
         "XPolicyLab/client_server/ws/model_server.py",
@@ -35,23 +98,6 @@ def validate_robodojo_root(root: Path, *, eval_script: str, env_cfg_type: str) -
             f"Invalid RoboDojo checkout at {root}; missing: {', '.join(missing)}"
         )
     return root
-
-
-def install_policy_adapter(root: Path) -> Path:
-    """Install only our small simulator-side adapter; never overwrite foreign files."""
-    policy_source = Path(__file__).with_name("easywam_policy")
-    destination = root / "XPolicyLab" / "policy" / "easywam_policy"
-    for name in ("deploy.py", "deploy.yml"):
-        source = policy_source / name
-        target = destination / name
-        if target.exists() and target.read_bytes() != source.read_bytes():
-            raise FileExistsError(f"Refusing to overwrite a different policy adapter: {target}")
-    destination.mkdir(parents=True, exist_ok=True)
-    for name in ("deploy.py", "deploy.yml"):
-        target = destination / name
-        if not target.exists():
-            shutil.copy2(policy_source / name, target)
-    return destination
 
 
 def load_inventory(root: Path) -> list[dict]:
@@ -96,30 +142,23 @@ def _checkpoint_tag(checkpoint: Path) -> str:
     return checkpoint.stem
 
 
-def _select_jobs(records: list[dict], task_name: str | None, seeds: list[int], episode_override: int | None) -> list[dict]:
-    if not seeds or any(seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds):
-        raise ValueError("seeds must be a nonempty list of distinct non-negative integers.")
-    names = {str(record["name"]) for record in records}
-    if task_name and task_name not in names:
-        raise ValueError(f"Unknown RoboDojo task: {task_name}")
-    selected = records
-    if task_name:
-        selected = [
-            record for record in records
-            if record["name"] == task_name
-            or (record["name"] == f"{task_name}_random" and task_name + "_random" in names)
-        ]
+def select_protocol_tasks(records, task_name, suites, episode_override):
+    if not suites or len(set(suites)) != len(suites) or any(suite not in SUITES for suite in suites):
+        raise ValueError(f"Select distinct RoboDojo suites from {tuple(SUITES)}.")
+    available = {record["name"]: record["dimension"] for record in records}
     jobs = []
-    for record in selected:
-        name = str(record["name"])
-        dimension = str(record["dimension"])
-        for seed in seeds:
-            jobs.append({
-                "task_name": name,
-                "dimension": dimension,
-                "seed": int(seed),
-                "episodes": expected_episodes(name, episode_override, dimension),
-            })
+    for suite in suites:
+        for name in SUITES[suite]:
+            if task_name is not None and name != task_name:
+                continue
+            if name not in available:
+                raise ValueError(f"The simulator is missing the selected task {name}.")
+            native = TASK_EPISODES[name]
+            count = native if episode_override is None else episode_override
+            if not 1 <= count <= native:
+                raise ValueError(f"{name} requires between 1 and {native} selected layouts.")
+            jobs.append({"task_name": name, "dimension": available[name],
+                         "suite": suite, "seed": 1, "episodes": count})
     return jobs
 
 
@@ -134,10 +173,10 @@ def create_task_file(path: Path, jobs: list[dict]) -> Path:
 def _sim_launch(
     *, root: Path, eval_script: str, task_name: str, seed: int, episodes: int, env_cfg_type: str,
     checkpoint_tag: str, physical_gpu: int, port: int, sim_env: str | None,
-    sim_envs_per_gpu: int, run_id: str,
+    sim_envs_per_gpu: int, run_id: str, layout_ids: list[int], save_video: bool,
 ) -> tuple[list[str], dict[str, str]]:
     command = [
-        "python", "-u", str(root / eval_script),
+        "python", "-u", str(Path(__file__).with_name("eval_robodojo_worker.py")),
         "--task_name", task_name, "--env_cfg_type", env_cfg_type,
         "--num_envs", str(sim_envs_per_gpu), "--enable_cameras",
         "--kit_args", " --enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera",
@@ -156,16 +195,25 @@ def _sim_launch(
     env["CUDA_VISIBLE_DEVICES"] = str(physical_gpu)
     env["EVAL_NUM"] = str(episodes)
     env["ROBODOJO_RUN_ID"] = run_id
+    env["ROBODOJO_LAYOUT_IDS"] = json.dumps(layout_ids)
+    env["EASYWAM_ROBODOJO_EVAL_SCRIPT"] = eval_script
+    env["EASYWAM_ROBODOJO_SAVE_VIDEO"] = "1" if save_video else "0"
     env["PYTHONUNBUFFERED"] = "1"
     return command, env
 
 
-def expected_episodes(
-    task_name: str, override: int | None = None, dimension: str | None = None
-) -> int:
-    native = 25 if dimension == "generalization" or task_name.endswith("_random") else 50
-    if override is not None:
-        if override <= 0:
-            raise ValueError("eval_num_episodes must be positive.")
-        return min(override, native)
-    return native
+def policy_config(cfg: DictConfig, checkpoint: Path, dataset_stats: Path) -> str:
+    from utils.config_resolvers import register_default_resolvers
+
+    register_default_resolvers()
+    values = OmegaConf.to_container(cfg, resolve=True)
+    values["ckpt"] = str(checkpoint)
+    values["EVALUATION"]["dataset_stats_path"] = str(dataset_stats)
+    return json.dumps(values)
+
+
+def server_command(sim_root: Path, port: int, config: str) -> list[str]:
+    return [
+        sys.executable, "-u", str(Path(__file__).with_name("policy.py")),
+        "--sim-root", str(sim_root), "--port", str(port), "--config", config,
+    ]

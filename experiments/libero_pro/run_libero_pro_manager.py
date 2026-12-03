@@ -1,4 +1,4 @@
-"""Multi-GPU manager for the official LIBERO-Pro five-dimension benchmark."""
+"""Multi-GPU manager for the official LIBERO-Pro four-dimension benchmark."""
 
 from __future__ import annotations
 
@@ -17,21 +17,26 @@ WORKER_ENTRY = PROJECT_ROOT / "experiments" / "libero_pro" / "eval_libero_pro_wo
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiments.render_backend import configure_mujoco_worker_env  # noqa: E402
+from experiments.rollout_pool import (
+    build_pool_slots,
+    configure_osmesa_worker_env,
+    evaluation_directory,
+    resolve_gpu_ids,
+    run_worker_pools,
+)
 from experiments.libero_pro.libero_pro_utils import (  # noqa: E402
-    TaskSpec,
     load_catalog,
     prepare_runtime_config,
     resolve_path,
     select_tasks,
 )
-from experiments.libero_pro.result_utils import result_path, is_valid_result, summarize_results
-from experiments.result_io import write_jsonl
-from experiments.rollout_pool import (
-    build_pool_slots,
-    evaluation_directory,
-    resolve_gpu_ids,
-    run_worker_pools,
+from experiments.libero_pro.result_utils import result_path, summarize_results
+from experiments.result_io import (
+    aggregate_episodes,
+    episode_jobs,
+    prepare_episodes,
+    read_episode,
+    write_jsonl,
 )
 
 
@@ -64,7 +69,6 @@ def _is_blocked_override(raw_override: str) -> bool:
         "EVALUATION.libero_pro_root",
         "EVALUATION.libero_pro_data_root",
         "EVALUATION.libero_pro_config_path",
-        "EVALUATION.max_steps",
     }
     return (
         key in blocked
@@ -96,10 +100,6 @@ def _resolve_dataset_stats_path(cfg: DictConfig) -> Optional[Path]:
     return None
 
 
-def _pending_tasks(output_dir: Path, tasks: list[TaskSpec]) -> list[TaskSpec]:
-    return [task for task in tasks if not is_valid_result(result_path(output_dir, task), task)]
-
-
 def _run_workers(
     cfg: DictConfig,
     *,
@@ -110,7 +110,7 @@ def _run_workers(
     task_choice: str,
     checkpoint: Path,
     dataset_stats: Path,
-    pending: list[TaskSpec],
+    pending: list[dict],
 ) -> None:
     num_gpus = int(cfg.MULTIRUN.get("num_gpus", 1))
     gpu_ids = resolve_gpu_ids(num_gpus=num_gpus, gpu_ids=cfg.MULTIRUN.get("gpu_ids"))
@@ -130,8 +130,8 @@ def _run_workers(
     cache_dir = output_dir / "runtime" / "cache"
     worker_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
-    shared_task_path = worker_dir / "pending_tasks.jsonl"
-    write_jsonl(shared_task_path, (task.to_dict() for task in pending), sort_keys=True)
+    shared_task_path = worker_dir / "pending_episodes.jsonl"
+    write_jsonl(shared_task_path, pending, sort_keys=True)
 
     extra_overrides = _collect_worker_overrides()
     specs = []
@@ -178,7 +178,7 @@ def _run_workers(
         env.setdefault("TORCH_SHOW_CPP_STACKTRACES", "1")
         specs.append((command, PROJECT_ROOT, env))
     run_worker_pools(
-        specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir, configure_render=configure_mujoco_worker_env,
+        specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir, configure_render=configure_osmesa_worker_env,
     )
 
 
@@ -222,6 +222,21 @@ def main(cfg: DictConfig) -> None:
                     "dataset_stats.json was not found. Pass EVALUATION.dataset_stats_path explicitly."
                 )
 
+        groups = {
+            task: list(episode_jobs(task.to_dict(), task.num_trials, task.max_steps,
+                                    "roboscope-libero-pro"))
+            for task in tasks
+        }
+        jobs = prepare_episodes(output_dir, (job for group in groups.values() for job in group))
+
+        def summarize():
+            for task, group in groups.items():
+                aggregate_episodes(
+                    output_dir, group, result_path(output_dir, task),
+                    {**task.to_dict(), "task_suite": task.suite, "official_max_steps": task.max_steps},
+                )
+            summarize_results(output_dir)
+
         write_jsonl(output_dir / "tasks.jsonl", (task.to_dict() for task in tasks), sort_keys=True)
         OmegaConf.save(config=cfg, f=str(output_dir / "manager_config.yaml"))
         (output_dir / "upstream.json").write_text(
@@ -246,10 +261,10 @@ def main(cfg: DictConfig) -> None:
             print("create_only=true: validated source/data and wrote task manifests.")
             return
 
-        pending = _pending_tasks(output_dir, tasks)
-        print(f"Completed tasks: {len(tasks) - len(pending)}; pending tasks: {len(pending)}")
+        pending = [job for job in jobs if read_episode(output_dir, job) is None]
+        print(f"Completed episodes: {len(jobs) - len(pending)}; pending episodes: {len(pending)}")
         if not pending:
-            summarize_results(output_dir)
+            summarize()
             return
         try:
             _run_workers(
@@ -263,15 +278,13 @@ def main(cfg: DictConfig) -> None:
                 dataset_stats=dataset_stats,
                 pending=pending,
             )
-        except BaseException:
-            summarize_results(output_dir)
-            raise
-        summarize_results(output_dir)
-        remaining = _pending_tasks(output_dir, tasks)
+        finally:
+            summarize()
+        remaining = [job for job in pending if read_episode(output_dir, job) is None]
         if remaining:
             raise RuntimeError(
-                f"Workers exited successfully but {len(remaining)} task results are missing. "
-                f"Resume from {output_dir} after inspecting worker logs."
+                f"Workers exited but {len(remaining)} episode results are missing. "
+                f"Inspect the worker logs in {output_dir}."
             )
 
 

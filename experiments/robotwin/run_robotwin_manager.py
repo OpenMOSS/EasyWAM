@@ -14,19 +14,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiments.robotwin.result_utils import (  # noqa: E402
-    summarize_results,
-    task_is_complete,
-    valid_phase_result,
+from experiments.result_io import read_episode, write_jsonl
+from experiments.robotwin.result_utils import summarize_results
+from experiments.robotwin.robotwin_utils import (
+    _resolve_path, build_episode_manifest, select_task_phases,
 )
-from experiments.robotwin.robotwin_utils import (  # noqa: E402
-    _load_all_tasks,
-    _resolve_ckpt_tag,
-    _resolve_path,
-    select_task_phases,
-    validate_robotwin_root,
-)
-from experiments.result_io import write_jsonl
 from experiments.rollout_pool import (
     build_pool_slots,
     evaluation_directory,
@@ -55,41 +47,26 @@ def _is_blocked_override(raw: str) -> bool:
     config_name="benchmark/sim_robotwin.yaml",
 )
 def main(cfg: DictConfig) -> None:
-    if cfg.ckpt is None:
-        raise ValueError("ckpt must not be None.")
-    checkpoint = _resolve_path(str(cfg.ckpt))
-    if not checkpoint.exists():
-        raise FileNotFoundError(checkpoint)
-    robotwin_root = validate_robotwin_root(
-        _resolve_path(str(cfg.EVALUATION.robotwin_root)), str(cfg.EVALUATION.eval_script)
-    )
-    configured_task = cfg.EVALUATION.task_name
-    tasks = (
-        _load_all_tasks(robotwin_root)
-        if configured_task is None or not str(configured_task).strip()
-        else [str(configured_task)]
-    )
+    create_only = bool(cfg.MULTIRUN.create_only)
+    checkpoint = _resolve_path(str(cfg.ckpt)) if cfg.ckpt is not None else None
+    if not create_only and (checkpoint is None or not checkpoint.is_file()):
+        raise FileNotFoundError(f"Checkpoint is missing: {checkpoint}")
+    install_dir = _resolve_path(str(cfg.EVALUATION.robotwin_runtime))
     selected = select_task_phases(cfg.MULTIRUN.task_configs)
-    phases = tuple(phase for phase, _ in selected)
-    raw_output = _resolve_path(str(cfg.EVALUATION.output_dir))
-    output_dir = (
-        PROJECT_ROOT
-        / "evaluate_results"
-        / "robotwin"
-        / _resolve_ckpt_tag(checkpoint)
-        / raw_output.name
-    )
+    output_dir = _resolve_path(str(cfg.EVALUATION.output_dir))
     with evaluation_directory(output_dir, cfg):
-        episodes = int(cfg.EVALUATION.eval_num_episodes)
-        pending_tasks = [task for task in tasks if not task_is_complete(output_dir, task, episodes, phases=phases)]
-        print(
-            f"Completed tasks: {len(tasks) - len(pending_tasks)}; "
-            f"pending tasks: {len(pending_tasks)}"
+        tasks, episodes = build_episode_manifest(
+            install_dir, output_dir, selected, int(cfg.EVALUATION.eval_num_episodes),
+            cfg.EVALUATION.task_name, create_only=create_only,
         )
         OmegaConf.save(cfg, output_dir / "manager_config.yaml")
-        if not pending_tasks:
-            summarize_results(output_dir, tasks, episodes, phases=phases)
-            print(f"RoboTwin evaluation already complete: {output_dir}")
+        if create_only:
+            print(f"Wrote {len(episodes)} RoboTwin episodes to {output_dir}.")
+            return
+        jobs = [job for job in episodes if read_episode(output_dir, job) is None]
+        print(f"Completed episodes: {len(episodes) - len(jobs)}; pending episodes: {len(jobs)}")
+        if not jobs:
+            summarize_results(output_dir, tasks, selected, episodes)
             return
 
         num_gpus = int(cfg.MULTIRUN.num_gpus)
@@ -103,12 +80,6 @@ def main(cfg: DictConfig) -> None:
             raise ValueError(
                 "inference_batch_size must be positive."
             )
-        jobs = [
-            {"task_name": task, "phase": phase, "task_config": task_config}
-            for task in pending_tasks
-            for phase, task_config in selected
-            if not valid_phase_result(output_dir, task, phase, episodes)
-        ]
         slots, env_slots = build_pool_slots(
             gpu_ids, workers_per_gpu=workers_per_gpu,
             sim_envs_per_gpu=cfg.MULTIRUN.sim_envs_per_gpu, pending_jobs=len(jobs),
@@ -155,8 +126,8 @@ def main(cfg: DictConfig) -> None:
         try:
             run_worker_pools(specs, env_slots=env_slots, task_file=task_path, log_dir=log_dir)
         finally:
-            summarize_results(output_dir, tasks, episodes, phases=phases)
-        if any(not task_is_complete(output_dir, task, episodes, phases=phases) for task in tasks):
+            summarize_results(output_dir, tasks, selected, episodes)
+        if any(read_episode(output_dir, job) is None for job in jobs):
             raise RuntimeError(f"RoboTwin evaluation incomplete; inspect {output_dir}")
         print(f"RoboTwin evaluation complete: {output_dir}")
 
