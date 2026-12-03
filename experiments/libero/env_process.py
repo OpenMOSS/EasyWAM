@@ -74,6 +74,12 @@ def _environment_main(
                     result = env.set_init_state(payload)
                 elif command == "step":
                     result = env.step(payload)
+                elif command == "step_chunk":
+                    for steps, action in enumerate(payload, start=1):
+                        observation, _, done, _ = env.step(action)
+                        if done:
+                            break
+                    result = observation, done, steps
                 elif command == "close":
                     env.close()
                     env = None
@@ -178,6 +184,11 @@ class LiberoEnvProcess:
 
     def step(self, action):
         return self._request("step", action)
+
+    def step_chunk(self, actions):
+        if not actions:
+            raise ValueError("Action chunk must not be empty.")
+        return self._request("step_chunk", actions)
 
     def close(self) -> None:
         if self._closed:

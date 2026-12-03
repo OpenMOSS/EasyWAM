@@ -6,7 +6,9 @@ import json
 import subprocess
 from pathlib import Path
 
-from experiments.vlabench.contract import FIXED_TRACKS
+from omegaconf import OmegaConf
+
+from experiments.vlabench.contract import CONTRACT_VERSION, FIXED_TRACKS
 
 UPSTREAM_REVISION = "cf588fe60c0c7282174fe979f5913170cfe69017"
 
@@ -97,3 +99,37 @@ def build_jobs(root, tracks, tasks=None, *, num_trials=10, seed=42, custom_track
     if not jobs:
         raise ValueError("No selected VLABench jobs")
     return jobs
+
+
+def _stats_path(cfg, checkpoint):
+    if cfg.EVALUATION.dataset_stats_path:
+        path = Path(str(cfg.EVALUATION.dataset_stats_path)).expanduser().resolve()
+    else:
+        path = next((parent / "dataset_stats.json" for parent in checkpoint.parents
+                     if (parent / "dataset_stats.json").is_file()), None)
+    if path is None or not path.is_file():
+        raise FileNotFoundError("Set EVALUATION.dataset_stats_path to the training dataset_stats.json")
+    return path
+
+
+def make_manifest(cfg, jobs, upstream):
+    checkpoint = Path(str(cfg.ckpt)).expanduser().resolve()
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
+    stats = _stats_path(cfg, checkpoint)
+    ev = OmegaConf.to_container(cfg.EVALUATION, resolve=True)
+    # Placement, concurrency and output paths do not change experiment identity.
+    for name in ("output_dir", "vlabench_root", "sim_python", "render_backend", "video_mode",
+                 "startup_timeout_seconds", "episode_timeout_seconds", "request_timeout_seconds"):
+        ev.pop(name, None)
+    ev["dataset_stats_path"] = None
+    identity = {"contract_version": CONTRACT_VERSION, "upstream": upstream,
+                "checkpoint_sha256": file_digest(checkpoint), "stats_sha256": file_digest(stats),
+                "seed": int(cfg.seed), "mixed_precision": str(cfg.mixed_precision),
+                "model": OmegaConf.to_container(cfg.model, resolve=True),
+                "processor": OmegaConf.to_container(cfg.data.train.processor, resolve=True),
+                "execution": {"vae_micro_batch_size": cfg.vae_micro_batch_size,
+                              "inference_cross_kv_reuse": cfg.inference_cross_kv_reuse},
+                "evaluation": ev, "jobs_digest": digest(jobs)}
+    return {"fingerprint": digest(identity), "identity": identity,
+            "checkpoint": str(checkpoint), "dataset_stats": str(stats)}

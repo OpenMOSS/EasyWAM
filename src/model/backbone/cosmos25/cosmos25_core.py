@@ -253,9 +253,11 @@ class Cosmos25Core(torch.nn.Module):
         torch.save(payload, path)
 
     def load_checkpoint(self, path, optimizer=None):
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        if optimizer is not None and "optimizer" not in payload:
+            raise ValueError("Invalid checkpoint: missing requested optimizer state.")
         self.dit.load_state_dict(payload["dit"], strict=True)
-        if optimizer is not None and "optimizer" in payload:
+        if optimizer is not None:
             optimizer.load_state_dict(payload["optimizer"])
         return payload
 

@@ -16,13 +16,13 @@ model:
 
 EVALUATION:
   robodojo_root: third_party/RoboDojo
+  eval_script: src/eval_client/main.py
   env_cfg_type: arx_x5
   action_type: joint
   task_name: null
   seeds: [0, 1, 2]
   eval_num_episodes: null # null uses the official 25/50-episode protocol
   sim_env: RoboDojo # null uses the current Python environment
-  sim_num_envs: null # null uses RoboDojo's sim config (normally 10; random is capped)
   output_dir: ./evaluate_results/robodojo/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
 
   action_horizon: null
@@ -52,7 +52,7 @@ MULTIRUN:
   policy_gpu_ids: null
   env_gpu_ids: null
   workers_per_gpu: 1
-  sim_workers_per_gpu: 1
+  sim_envs_per_gpu: 10
   inference_batch_size: 4
   inference_batch_wait_ms: 3
   prompt_cache_size: 20

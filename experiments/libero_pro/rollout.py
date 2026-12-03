@@ -1,4 +1,3 @@
-import json
 import inspect
 import logging
 import os
@@ -8,12 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-import hydra
 import numpy as np
 import torch
 from accelerate import PartialState
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from PIL import Image
 from tqdm import tqdm
 
@@ -26,7 +24,8 @@ if str(SRC_ROOT) not in sys.path:
 
 from experiments.image_utils import center_crop_resize as _center_crop_resize, rgb_to_tensor
 
-from experiments.libero.libero_utils import (
+from experiments.libero_pro.libero_pro_utils import (
+    ActionEnsembler,
     LIBERO_ENV_RESOLUTION,
     get_libero_dummy_action,
     get_libero_env,
@@ -38,41 +37,24 @@ from experiments.libero.libero_utils import (
 )
 from data.lerobot.processors.wam_processor import WAMProcessor
 from data.lerobot.utils.normalizer import load_dataset_stats_from_json
-from utils.pytorch_utils import set_global_seed
 from data.lerobot.prompts import DEFAULT_PROMPT
-from libero.libero import benchmark
-from experiments.libero.action_ensembler import ActionEnsembler
-from experiments.prompt_context_cache import PromptContextCache
+from experiments.local_policy import RemotePolicy
 from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 
-OmegaConf.register_new_resolver("eval", eval)
-OmegaConf.register_new_resolver("max", lambda x: max(x))
-OmegaConf.register_new_resolver("split", lambda s, idx: s.split("/")[int(idx)])
+from utils.config_resolvers import register_default_resolvers
+
+register_default_resolvers()
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
 @dataclass
 class LiberoEvalRuntime:
-    model: torch.nn.Module
+    model: torch.nn.Module | RemotePolicy | None
     processor: WAMProcessor
     action_horizon: int
     input_w: int
     input_h: int
-    model_device: str
-    prompt_cache: PromptContextCache
-    batcher: Any = None
-
-
-class NumpyEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, np.integer):
-            return int(obj)
-        if isinstance(obj, np.floating):
-            return float(obj)
-        if isinstance(obj, np.ndarray):
-            return obj.tolist()
-        return super().default(obj)
 
 
 def _normalize_mixed_precision(mixed_precision: str) -> str:
@@ -329,15 +311,13 @@ def _compute_clip_mean_psnr(
 def _predict_action_chunk(
     obs: dict,
     task_description: str,
-    model: torch.nn.Module,
+    model: RemotePolicy,
     processor: WAMProcessor,
     cfg: DictConfig,
     *,
     action_horizon: int,
     input_w: int,
     input_h: int,
-    model_device: str,
-    prompt_cache: PromptContextCache,
     timing: dict[str, float],
 ) -> tuple[np.ndarray, dict, Optional[list[Image.Image]]]:
     num_inference_steps_cfg = cfg.EVALUATION.get("num_inference_steps", None)
@@ -353,8 +333,8 @@ def _predict_action_chunk(
         processor=processor,
         width=input_w,
         height=input_h,
-        device="cpu" if isinstance(model, LiberoEvalRuntime) else model_device,
-        dtype=torch.float32 if isinstance(model, LiberoEvalRuntime) else model.torch_dtype,
+        device="cpu",
+        dtype=torch.float32,
     )
 
     infer_kwargs = {
@@ -377,31 +357,21 @@ def _predict_action_chunk(
     if visualize_future_video:
         infer_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
     elif bool(getattr(
-        model.model if isinstance(model, LiberoEvalRuntime) else model,
+        model,
         "_eval_supports_num_video_frames",
         False,
     )):
         infer_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
 
     infer_started = time.perf_counter()
-    if isinstance(model, LiberoEvalRuntime):
-        pred = model.batcher.submit(
-            "joint" if visualize_future_video else "action",
-            prompt=prompt,
-            **infer_kwargs,
-        )
-        timing["prompt_encode_seconds"] += float(pred.get("prompt_encode_seconds", 0.0))
-        if visualize_future_video:
-            predicted_future_frames = _select_predicted_future_frames(pred["video"], cfg)
-    else:
-        context, context_mask = prompt_cache.get(prompt)
-        infer_kwargs.update(prompt=None, context=context, context_mask=context_mask)
-        with torch.inference_mode():
-            if visualize_future_video:
-                pred = model.infer_joint(**infer_kwargs)
-                predicted_future_frames = _select_predicted_future_frames(pred["video"], cfg)
-            else:
-                pred = model.infer_action(**infer_kwargs)
+    pred = model.submit(
+        "joint" if visualize_future_video else "action",
+        prompt=prompt,
+        **infer_kwargs,
+    )
+    timing["prompt_encode_seconds"] += float(pred.get("prompt_encode_seconds", 0.0))
+    if visualize_future_video:
+        predicted_future_frames = _select_predicted_future_frames(pred["video"], cfg)
     timing["inference_seconds"] += time.perf_counter() - infer_started
     action = pred["action"]  # [T, D]
 
@@ -451,7 +421,7 @@ def run_single_episode(
     env,
     initial_state,
     task_description: str,
-    model: torch.nn.Module,
+    model: RemotePolicy,
     processor: WAMProcessor,
     cfg: DictConfig,
     episode_idx: int,
@@ -459,8 +429,6 @@ def run_single_episode(
     action_horizon: int,
     input_w: int,
     input_h: int,
-    model_device: str,
-    prompt_cache: PromptContextCache,
     timing: dict[str, float],
 ) -> tuple[bool, list, list[dict[str, Any]], Optional[float]]:
     max_steps = _get_max_steps(
@@ -516,8 +484,6 @@ def run_single_episode(
                 action_horizon=action_horizon,
                 input_w=input_w,
                 input_h=input_h,
-                model_device=model_device,
-                prompt_cache=prompt_cache,
                 timing=timing,
             )
             if predicted_future_frames is not None:
@@ -543,7 +509,14 @@ def run_single_episode(
                 replay_images.append(imgs.copy())
 
         sim_started = time.perf_counter()
-        obs, _, done, _ = env.step(pending_actions.pop(0))
+        if not collect_rollout_video and not visualize_future_video:
+            actions = pending_actions[:max_steps + num_steps_wait - t]
+            obs, done, executed = env.step_chunk(actions)
+            pbar.update(executed - 1)
+            t += executed - 1
+            del pending_actions[:executed]
+        else:
+            obs, _, done, _ = env.step(pending_actions.pop(0))
         timing["simulation_seconds"] += time.perf_counter() - sim_started
         if visualize_future_video and current_predicted_future_clip is not None:
             current_replan_step += 1
@@ -609,7 +582,7 @@ def run_single_episode(
 def run_single_task(
     task,
     initial_states,
-    model: torch.nn.Module,
+    model: RemotePolicy,
     processor: WAMProcessor,
     cfg: DictConfig,
     video_dir: Path,
@@ -618,11 +591,7 @@ def run_single_task(
     action_horizon: int,
     input_w: int,
     input_h: int,
-    model_device: str,
-    prompt_cache: PromptContextCache,
 ) -> dict:
-    if not isinstance(model, LiberoEvalRuntime):
-        prompt_cache.clear()
     timing = {
         "environment_initialize_seconds": 0.0,
         "prompt_encode_seconds": 0.0,
@@ -637,7 +606,6 @@ def run_single_task(
         prompt_source=str(cfg.EVALUATION.get("prompt_source", "task_language")),
     )
     timing["environment_initialize_seconds"] = time.perf_counter() - env_started
-    prompt_encode_before = prompt_cache.encode_seconds
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     video_mode = _get_video_mode(cfg)
     results = {
@@ -685,8 +653,6 @@ def run_single_task(
                 action_horizon=action_horizon,
                 input_w=input_w,
                 input_h=input_h,
-                model_device=model_device,
-                prompt_cache=prompt_cache,
                 timing=timing,
             )
             if success:
@@ -749,39 +715,35 @@ def run_single_task(
         valid_episode_psnr = [x for x in results["episode_future_video_psnr"] if x is not None]
         if len(valid_episode_psnr) > 0:
             results["future_video_psnr_mean"] = float(np.mean(valid_episode_psnr))
-    if not isinstance(model, LiberoEvalRuntime):
-        timing["prompt_encode_seconds"] = prompt_cache.encode_seconds - prompt_encode_before
+
     if bool(cfg.EVALUATION.get("timing_enabled", False)):
         results["timing"] = timing
     return results
 
 
-def build_eval_runtime(cfg: DictConfig) -> LiberoEvalRuntime:
-    partial_state = PartialState()
-    partial_state.config = cfg
+def build_eval_runtime(cfg: DictConfig, *, load_model: bool = True) -> LiberoEvalRuntime:
     if cfg.ckpt is None:
         raise ValueError("cfg.ckpt must not be None.")
     _validate_visualize_future_video_cfg(cfg)
     _get_video_mode(cfg)
 
-    env_num = int(cfg.EVALUATION.get("env_num", 1))
-    if env_num != 1:
-        raise ValueError("Only env_num=1 is supported by the LIBERO evaluator.")
-
-    model_device = _resolve_eval_device(cfg)
-    model_dtype = _mixed_precision_to_model_dtype(cfg.get("mixed_precision", "bf16"))
-    model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
-    model = configure_model_execution(
-        model,
-        vae_micro_batch_size=cfg.get("vae_micro_batch_size", 1),
-        inference_cross_kv_reuse=cfg.get("inference_cross_kv_reuse", True),
-    )
-    _load_model_checkpoint(model, str(cfg.ckpt))
-    model = model.to(model_device).eval()
-    model = configure_inference_compile_from_config(model, cfg.EVALUATION)
-    model._eval_supports_num_video_frames = (
-        "num_video_frames" in inspect.signature(model.infer_action_batch).parameters
-    )
+    model = None
+    if load_model:
+        PartialState().config = cfg
+        model_device = _resolve_eval_device(cfg)
+        model_dtype = _mixed_precision_to_model_dtype(cfg.get("mixed_precision", "bf16"))
+        model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
+        model = configure_model_execution(
+            model,
+            vae_micro_batch_size=cfg.get("vae_micro_batch_size", 1),
+            inference_cross_kv_reuse=cfg.get("inference_cross_kv_reuse", True),
+        )
+        _load_model_checkpoint(model, str(cfg.ckpt))
+        model = model.to(model_device).eval()
+        model = configure_inference_compile_from_config(model, cfg.EVALUATION)
+        model._eval_supports_num_video_frames = (
+            "num_video_frames" in inspect.signature(model.infer_action_batch).parameters
+        )
 
     dataset_stats_path = _resolve_dataset_stats_path(cfg)
     dataset_stats = load_dataset_stats_from_json(str(dataset_stats_path))
@@ -803,7 +765,6 @@ def build_eval_runtime(cfg: DictConfig) -> LiberoEvalRuntime:
         raise ValueError(f"data.train.video_size must be [H, W], got {video_size}")
     input_h = int(video_size[0])
     input_w = int(video_size[1])
-    prompt_cache = PromptContextCache(model)
 
     return LiberoEvalRuntime(
         model=model,
@@ -811,8 +772,6 @@ def build_eval_runtime(cfg: DictConfig) -> LiberoEvalRuntime:
         action_horizon=action_horizon,
         input_w=input_w,
         input_h=input_h,
-        model_device=model_device,
-        prompt_cache=prompt_cache,
     )
 
 
@@ -820,7 +779,7 @@ def evaluate_task_with_runtime(
     cfg: DictConfig,
     runtime: LiberoEvalRuntime,
     *,
-    task_suite=None,
+    task_suite,
     result_metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     start_time = time.time()
@@ -836,8 +795,6 @@ def evaluate_task_with_runtime(
     if bool(cfg.EVALUATION.get("visualize_future_video", False)):
         predicted_video_dir.mkdir(parents=True, exist_ok=True)
 
-    if task_suite is None:
-        task_suite = benchmark.get_benchmark_dict()[suite_name]()
     task = task_suite.get_task(task_id)
     initial_states = task_suite.get_task_init_states(task_id)
     logging.info(
@@ -864,7 +821,7 @@ def evaluate_task_with_runtime(
     task_results = run_single_task(
         task=task,
         initial_states=initial_states,
-        model=runtime if runtime.batcher is not None else runtime.model,
+        model=runtime.model,
         processor=runtime.processor,
         cfg=cfg,
         video_dir=video_dir,
@@ -872,8 +829,6 @@ def evaluate_task_with_runtime(
         action_horizon=runtime.action_horizon,
         input_w=runtime.input_w,
         input_h=runtime.input_h,
-        model_device=runtime.model_device,
-        prompt_cache=runtime.prompt_cache,
     )
     results.update(task_results)
     results["duration"] = time.time() - start_time
@@ -883,46 +838,3 @@ def evaluate_task_with_runtime(
         results["duration"],
     )
     return results
-
-
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    try:
-        with temp_path.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=4, cls=NumpyEncoder)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, path)
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-
-@hydra.main(
-    version_base="1.3",
-    config_path="../../configs",
-    config_name="benchmark/sim_libero.yaml",
-)
-def eval_single_process(cfg: DictConfig):
-    if cfg.get("seed") is not None:
-        set_global_seed(int(cfg.seed), get_worker_init_fn=False)
-
-    runtime = build_eval_runtime(cfg)
-    logging.info("Running LIBERO evaluation with env_num=1")
-    results = evaluate_task_with_runtime(cfg, runtime)
-    output_dir = Path(cfg.EVALUATION.output_dir) / cfg.EVALUATION.task_suite_name
-    output_file = output_dir / f"gpu{cfg.gpu_id}_task{cfg.EVALUATION.task_id}_results.json"
-    write_json_atomic(output_file, results)
-
-    print(
-        f"Task {cfg.EVALUATION.task_id} completed: "
-        f"{results['successes']}/{cfg.EVALUATION.num_trials} successes"
-    )
-    if results.get("future_video_psnr_mean") is not None:
-        print(f"Task {cfg.EVALUATION.task_id} future-video PSNR mean: {results['future_video_psnr_mean']:.4f}")
-    print(f"Time taken: {results['duration']:.2f} seconds")
-    return results
-
-
-if __name__ == "__main__":
-    eval_single_process()

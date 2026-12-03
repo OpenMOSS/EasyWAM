@@ -15,8 +15,6 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
-  task_suite_name: libero_spatial
-  task_id: 0
   # The official LIBERO-Plus protocol evaluates every perturbation task once.
   num_trials: 1
   output_dir: ./evaluate_results/libero_plus/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
@@ -63,7 +61,7 @@ MULTIRUN:
   num_gpus: 4
   gpu_ids: null
   workers_per_gpu: 5
-  env_num_per_worker: 16
+  sim_envs_per_gpu: 80
   inference_batch_size: 4
   inference_batch_wait_ms: 3
   prompt_cache_size: 20
@@ -71,7 +69,6 @@ MULTIRUN:
 # Internal worker arguments populated by run_libero_plus_manager.py.
 WORKER:
   task_file: null
-  task_cursor: null
   worker_index: 0
 
 hydra:

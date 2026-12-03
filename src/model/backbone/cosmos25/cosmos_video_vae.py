@@ -69,12 +69,11 @@ class CosmosVideoVAE(nn.Module):
     @torch.no_grad()
     def encode(
         self,
-        video,
+        video: torch.Tensor,
         device: str | torch.device | None = None,
     ):
-        input_was_list = isinstance(video, (list, tuple))
-        if input_was_list:
-            video = torch.stack([value for value in video])
+        if not isinstance(video, torch.Tensor):
+            raise ValueError("Expected a five-dimensional batch Tensor.")
         if device is not None:
             video = video.to(device=device)
         if video.ndim != 5 or video.shape[1] != 3:
@@ -89,19 +88,16 @@ class CosmosVideoVAE(nn.Module):
             for start in range(0, video.shape[0], chunk_size)
         ]
         result = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
-        if input_was_list:
-            return [item for item in result]
         return result
 
     @torch.no_grad()
     def decode(
         self,
-        latents,
+        latents: torch.Tensor,
         device: str | torch.device | None = None,
     ):
-        input_was_list = isinstance(latents, (list, tuple))
-        if input_was_list:
-            latents = torch.stack([value for value in latents])
+        if not isinstance(latents, torch.Tensor):
+            raise ValueError("Expected a five-dimensional batch Tensor.")
         if device is not None:
             latents = latents.to(device=device)
         if latents.ndim != 5 or latents.shape[1] != self.latent_channels:
@@ -112,6 +108,4 @@ class CosmosVideoVAE(nn.Module):
             for start in range(0, latents.shape[0], chunk_size)
         ]
         result = (outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)).clamp(-1, 1)
-        if input_was_list:
-            return [item for item in result]
         return result

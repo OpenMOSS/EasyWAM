@@ -572,18 +572,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
             for cam in image_keys:
                 item[cam] = self.image_transforms(item[cam])
 
-        if "task_index" in item:
-            task_idx = int(item["task_index"].item())
-            if task_idx not in self.meta.tasks:
-                raise ValueError(f"Unknown task_index {task_idx} in episode {ep_idx}")
-            item["task"] = self.meta.tasks[task_idx]
-        else:
-            episode_tasks = self.meta.episodes[ep_idx].get("tasks") or []
-            if len(episode_tasks) != 1:
-                raise ValueError(
-                    f"Episode {ep_idx} has no per-frame task_index and does not declare exactly one task"
-                )
-            item["task"] = str(episode_tasks[0])
+        if "task_index" not in item:
+            raise ValueError(f"LeRobot v3 frame is missing task_index in episode {ep_idx}")
+        task_idx = int(item["task_index"].item())
+        if task_idx not in self.meta.tasks:
+            raise ValueError(f"Unknown task_index {task_idx} in episode {ep_idx}")
+        item["task"] = self.meta.tasks[task_idx]
         if "coarse_task_index" in item:
             coarse_task_index = item["coarse_task_index"].item()
             item["coarse_task"] = self.meta.tasks[coarse_task_index]
@@ -591,10 +585,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if "operating_hand_index" in item:
             operating_hand_index = item["operating_hand_index"].item()
             item["operating_hand"] = self.meta.tasks[operating_hand_index]
-        
-        if "subtask_annotation" in item and hasattr(self.meta, "annotations"):
-            index = item["subtask_annotation"][0].item()
-            item["subtask"] = self.meta.annotations["subtask"][index]
         
         if "atomic_task_index" in item and item["atomic_task_index"] is not None:
             atomic_task_index = item["atomic_task_index"].item()

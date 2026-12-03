@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import importlib.metadata
+import json
+import subprocess
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -93,3 +95,32 @@ def load_official_jobs(
         if horizon <= 0:
             raise RuntimeError(f"Invalid horizon {horizon} for RoboCasa task {task_name}.")
     return jobs, get_task_horizon
+
+
+def write_environment_metadata(path: Path, robocasa_root: Path) -> None:
+    try:
+        version = importlib.metadata.version("robocasa")
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    commit = None
+    if (robocasa_root / ".git").exists():
+        completed = subprocess.run(
+            ["git", "-C", str(robocasa_root), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode == 0:
+            commit = completed.stdout.strip()
+    path.write_text(
+        json.dumps(
+            {
+                "robocasa_root": str(robocasa_root),
+                "robocasa_version": version,
+                "robocasa_git_commit": commit,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )

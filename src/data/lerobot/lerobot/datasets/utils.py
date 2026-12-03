@@ -10,7 +10,6 @@ from typing import Any
 import array
 
 import datasets
-import jsonlines
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
@@ -20,22 +19,12 @@ from huggingface_hub import DatasetCard, DatasetCardData, HfApi
 from PIL import Image as PILImage
 from torchvision import transforms
 
-from functools import partial
 
 INFO_PATH = "meta/info.json"
 STATS_PATH = "meta/stats.json"
 TASKS_PATH = "meta/tasks.parquet"
 EPISODES_DIR = "meta/episodes"
 
-ANNOTATION_PATHS = {
-    "subtask": "annotations/subtask_annotations.jsonl",
-    "scene": "annotations/scene_annotations.jsonl",
-    "gripper_mode": "annotations/gripper_mode_annotation.jsonl",
-    "gripper_activity": "annotations/gripper_activity_annotation.jsonl",
-    "eef_velocity": "annotations/eef_velocity_annotation.jsonl",
-    "eef_acc_mag": "annotations/eef_acc_mag_annotation.jsonl",
-    "eef_direction": "annotations/eef_direction_annotation.jsonl",
-}
 
 DEFAULT_IMAGE_PATH = "images/{image_key}/episode_{episode_index:06d}/frame_{frame_index:06d}.jpeg"
 
@@ -116,24 +105,6 @@ def write_json(data: dict, fpath: Path) -> None:
     fpath.parent.mkdir(exist_ok=True, parents=True)
     with open(fpath, "w") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
-
-
-def load_jsonlines(fpath: Path) -> list[Any]:
-    loose_loader = partial(json.loads, strict=False)
-    with jsonlines.open(fpath, "r", loads=loose_loader) as reader:
-        return list(reader)
-
-
-def write_jsonlines(data: dict, fpath: Path) -> None:
-    fpath.parent.mkdir(exist_ok=True, parents=True)
-    with jsonlines.open(fpath, "w") as writer:
-        writer.write_all(data)
-
-
-def append_jsonlines(data: dict, fpath: Path) -> None:
-    fpath.parent.mkdir(exist_ok=True, parents=True)
-    with jsonlines.open(fpath, "a") as writer:
-        writer.write(data)
 
 
 def write_info(info: dict, local_dir: Path):
@@ -228,14 +199,6 @@ def load_episodes(local_dir: Path) -> dict[int, dict]:
             episodes[episode_index] = episode
 
     return dict(sorted(episodes.items()))
-
-def load_annotations(local_dir: Path) -> dict[str, dict[int, str]]:
-    annotations = {}
-    for key, path in ANNOTATION_PATHS.items():
-        anno = load_jsonlines(local_dir / path)
-        anno = {item[f"{key}_index"]: item[key] for item in sorted(anno, key=lambda x: x[f"{key}_index"])}
-        annotations[key] = anno
-    return annotations
 
 def load_image_as_numpy(
     fpath: str | Path, dtype: np.dtype = np.float32, channel_first: bool = True

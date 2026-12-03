@@ -46,8 +46,12 @@ class Flux2VideoVAE(nn.Module):
 
     @torch.no_grad()
     def encode(self, images: torch.Tensor) -> torch.Tensor:
+        if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[1] != 3:
+            raise ValueError("Expected a batch of RGB images [B,3,H,W].")
         return self.model.encode(images)
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
+        if not isinstance(latents, torch.Tensor) or latents.ndim != 4:
+            raise ValueError("Expected a batch of image latents [B,C,H,W].")
         return self.model.decode(latents)

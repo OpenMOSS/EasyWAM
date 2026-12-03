@@ -57,7 +57,7 @@ The backbone configuration supplies `text_encoder_id`. All encoders use the same
 | `mixed_precision` | `bf16` | One of `no`, `fp16`, or `bf16`. |
 | `max_grad_norm` | `1.0` | Gradient clipping threshold. |
 | `seed` | `42` | Training and worker seed. |
-| `resume` | `null` | Resume input; leave null for a fresh run. |
+| `resume` | `null` | Pass a training-state directory with `trainer_state.json` for full resume, or a current policy checkpoint file to load weights. |
 
 The launcher controls distributed execution, while Hydra controls training behavior:
 
@@ -106,4 +106,4 @@ Common policy controls include:
 
 `replan_steps` is bounded by the predicted action horizon at runtime. Shorter replanning reacts more frequently but invokes the model more often. `num_inference_steps` must be positive; reducing it trades denoising compute for possible policy-quality loss.
 
-`MULTIRUN.num_gpus`, `gpu_ids`, `workers_per_gpu`, and `env_num_per_worker` control evaluation GPUs, model copies, and rollout actors rather than training world size. With `gpu_ids=null`, the first `num_gpus` devices are used; otherwise `gpu_ids` is an ordered candidate pool and its first `num_gpus` entries are selected. Inference batching options apply independently to each model worker. See the [LIBERO](../benchmark/libero.md), [LIBERO-Plus](../benchmark/libero_plus.md), [RoboTwin](../benchmark/robotwin.md), and [RoboCasa365](../benchmark/robocasa.md) guides for benchmark-specific selectors and resume rules.
+`MULTIRUN.num_gpus`, `gpu_ids`, `workers_per_gpu`, and `sim_envs_per_gpu` control evaluation GPUs, model copies, and rollout actors rather than training world size. With `gpu_ids=null`, the first `num_gpus` devices are used; otherwise `gpu_ids` is an ordered candidate pool and its first `num_gpus` entries are selected. Inference batching options apply independently to each model worker. See the [LIBERO](../benchmark/libero.md), [LIBERO-Plus](../benchmark/libero_plus.md), [RoboTwin](../benchmark/robotwin.md), and [RoboCasa365](../benchmark/robocasa.md) guides for benchmark-specific selectors and resume rules.

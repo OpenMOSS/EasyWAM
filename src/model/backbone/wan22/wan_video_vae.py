@@ -77,9 +77,9 @@ class WanVideoVAE(nn.Module):
         video = self.model.decode(hidden_state, self.scale)
         return video.clamp_(-1, 1)
 
-    def encode(self, videos, device):
-        if isinstance(videos, (list, tuple)):
-            videos = torch.stack(tuple(videos))
+    def encode(self, videos: torch.Tensor, device):
+        if not isinstance(videos, torch.Tensor) or videos.ndim != 5:
+            raise ValueError("Expected a five-dimensional batch Tensor.")
         chunk_size = self._chunk_size(int(videos.shape[0]))
         outputs = [
             self.single_encode(videos[start : start + chunk_size], device)
@@ -87,9 +87,9 @@ class WanVideoVAE(nn.Module):
         ]
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
-    def decode(self, hidden_states, device):
-        if isinstance(hidden_states, (list, tuple)):
-            hidden_states = torch.stack(tuple(hidden_states))
+    def decode(self, hidden_states: torch.Tensor, device):
+        if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 5:
+            raise ValueError("Expected a five-dimensional batch Tensor.")
         chunk_size = self._chunk_size(int(hidden_states.shape[0]))
         outputs = [
             self.single_decode(hidden_states[start : start + chunk_size], device)

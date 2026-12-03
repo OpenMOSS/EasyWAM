@@ -1,26 +1,49 @@
 """Utils for evaluating policies in LIBERO simulation environments."""
 
 import math
+import re
 import time
-import pathlib
+from collections import defaultdict
+from pathlib import Path
 
-import imageio
-from PIL import Image, ImageDraw
 import numpy as np
-from libero.libero import get_libero_path
-from utils.video_io import save_mp4
-from experiments.libero.env_process import LiberoEnvProcess
-from experiments.libero.task_language import strip_libero_plus_metadata
 
-DATE = time.strftime("%Y_%m_%d")
+from experiments.libero.env_process import LiberoEnvProcess
+
+
+_NUMBER_PATTERN = r"-?\d+(?:\.\d+)?"
+_LIBERO_PLUS_METADATA_SUFFIX_PATTERNS = (
+    re.compile(
+        rf"\s+view(?:\s+{_NUMBER_PATTERN}){{5}}"
+        rf"\s+initstate\s+\d+(?:\s+noise\s+\d+)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\s+(?:table|tb|light|add)\s+\d+$", re.IGNORECASE),
+    re.compile(r"\s+level\d+\s+sample\d+$", re.IGNORECASE),
+)
+
+
+def strip_libero_plus_metadata(task_language: str) -> str:
+    """Remove only LIBERO-Plus perturbation metadata appended to task language."""
+    for pattern in _LIBERO_PLUS_METADATA_SUFFIX_PATTERNS:
+        cleaned_language, substitutions = pattern.subn("", task_language)
+        if substitutions:
+            return cleaned_language
+    return task_language
+
+
 DATE_TIME = time.strftime("%Y_%m_%d-%H_%M_%S")
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
 
 
-def get_libero_env(task, resolution, seed, env_num=1, prompt_source="task_language"):
+def get_libero_path(name):
+    from libero.libero import get_libero_path as resolve_path
+
+    return resolve_path(name)
+
+
+def get_libero_env(task, resolution, seed, *, prompt_source="task_language"):
     """Initializes and returns the LIBERO environment, along with the task description."""
-    if env_num != 1:
-        raise ValueError(f"Isolated LIBERO evaluation requires env_num=1, got {env_num}.")
     supported_prompt_sources = {
         "task_language",
         "task_language_without_metadata",
@@ -32,7 +55,7 @@ def get_libero_env(task, resolution, seed, env_num=1, prompt_source="task_langua
             f"{prompt_source!r}. Expected one of {sorted(supported_prompt_sources)}."
         )
     task_bddl_path = (
-        pathlib.Path(get_libero_path("bddl_files"))
+        Path(get_libero_path("bddl_files"))
         / task.problem_folder
         / task.bddl_file
     )
@@ -63,11 +86,11 @@ def get_libero_image(obs):
     """Extracts image from observations and preprocesses it."""
     img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
     # IMPORTANT: rotate 180 degrees to match train preprocessing
-    
+
     # [yc] wrist image
     wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
     # IMPORTANT: rotate 180 degrees to match train preprocessing
-    
+
     return {
         "image": img,
         "wrist_image": wrist_img
@@ -77,6 +100,9 @@ def save_rollout_video(rollout_dir, rollout_images, idx, success, task_descripti
     """Saves an MP4 replay of an episode."""
     processed_task_description = task_description.lower().replace(" ", "_").replace("\n", "_").replace(".", "_")[:50]
     mp4_path = f"{rollout_dir}/{DATE_TIME}--episode={idx}--success={success}--task={processed_task_description}.mp4"
+    import imageio
+    from PIL import Image, ImageDraw
+
     video_writer = imageio.get_writer(mp4_path, fps=fps)
     for img in rollout_images:
         if isinstance(img, dict):
@@ -112,6 +138,8 @@ def save_prediction_video(
     fps=8,
 ):
     """Saves an MP4 comparison of ground-truth and predicted future frames for one replanning clip."""
+    from PIL import Image, ImageDraw
+
     num_frames = min(len(gt_frames), len(pred_frames))
     if num_frames <= 0:
         raise ValueError("Cannot save prediction video with empty GT/pred frame lists.")
@@ -157,18 +185,13 @@ def save_prediction_video(
         f"{rollout_dir}/{DATE_TIME}--episode={idx}--success={success}"
         f"--task={processed_task_description}--replan={replan_tag}--gt-pred.mp4"
     )
+    from utils.video_io import save_mp4
+
     save_mp4(stitched_frames, mp4_path, fps=fps)
     print(f"Saved predicted future comparison MP4 at path {mp4_path}")
     if log_file is not None:
         log_file.write(f"Saved predicted future comparison MP4 at path {mp4_path}\n")
     return mp4_path
-
-def binarize_gripper_open(open_val: np.ndarray | float) -> np.ndarray:
-    arr = np.asarray(open_val, dtype=np.float32).reshape(-1)
-    v = float(arr[0])
-    bin_val = (v > 0.5)
-    return np.asarray(bin_val, dtype=np.float32)
-
 
 def quat2axisangle(quat):
     """
@@ -204,3 +227,31 @@ def invert_gripper_action(action):
     """
     action[..., -1] = action[..., -1] * -1.0
     return action
+
+
+class ActionEnsembler:
+    def __init__(self):
+        self.action_cache = defaultdict(list)
+
+    def reset(self):
+        self.action_cache.clear()
+
+    def add_actions(self, action_chunk: np.ndarray, start_timestamp: int):
+        horizon, action_dim = action_chunk.shape
+
+        for i in range(horizon):
+            target_ts = start_timestamp + i
+            self.action_cache[target_ts].append(action_chunk[i, :])
+
+    def get_action(self, timestamp: int) -> np.ndarray:
+        if timestamp not in self.action_cache:
+            raise ValueError(f"No actions cached for timestamp {timestamp}")
+        preds = self.action_cache[timestamp]
+        stacked_preds = np.stack(preds, axis=0)
+        averaged_action = np.mean(stacked_preds, axis=0)
+        return averaged_action
+
+    def _cleanup(self, current_timestamp: int):
+        keys_to_delete = [ts for ts in self.action_cache.keys() if ts < current_timestamp]
+        for ts in keys_to_delete:
+            del self.action_cache[ts]

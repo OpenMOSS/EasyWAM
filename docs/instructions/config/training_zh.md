@@ -57,7 +57,7 @@ python scripts/precompute_text_embeds.py task=libero_easywam_mot_wan22
 | `mixed_precision` | `bf16` | 可选值为 `no`、`fp16` 或 `bf16`。 |
 | `max_grad_norm` | `1.0` | 梯度裁剪阈值。 |
 | `seed` | `42` | 训练和 DataLoader worker 随机种子。 |
-| `resume` | `null` | 恢复训练输入；新训练保持 null。 |
+| `resume` | `null` | 完整续训传入含 `trainer_state.json` 的状态目录。只加载权重时传入当前格式的策略 checkpoint。 |
 
 Launcher 控制分布式执行，Hydra 配置控制训练行为：
 
@@ -106,4 +106,4 @@ NNODES=2 NODE_RANK=0 MASTER_ADDR=<host> MASTER_PORT=29500 \
 
 运行时会将 `replan_steps` 限制在预测 action horizon 内。缩短 replanning 间隔可以更频繁地响应环境，但会更频繁地调用模型。`num_inference_steps` 必须为正数；减少步数会降低去噪计算量，但可能损失 policy 质量。
 
-`MULTIRUN.num_gpus`、`gpu_ids`、`workers_per_gpu` 和 `env_num_per_worker` 分别控制评测 GPU、模型副本和 rollout actor，不是训练 world size。`gpu_ids=null` 时使用前 `num_gpus` 张卡；否则 `gpu_ids` 是有序候选池，实际选择其中前 `num_gpus` 项。推理组批选项按每个模型 worker 独立生效。Benchmark 专属筛选条件和断点续评规则请参阅 [LIBERO](../benchmark/libero_zh.md)、[LIBERO-Plus](../benchmark/libero_plus_zh.md)、[RoboTwin](../benchmark/robotwin_zh.md) 和 [RoboCasa365](../benchmark/robocasa_zh.md) 指南。
+`MULTIRUN.num_gpus`、`gpu_ids`、`workers_per_gpu` 和 `sim_envs_per_gpu` 分别控制评测 GPU、模型副本和 rollout actor，不是训练 world size。`gpu_ids=null` 时使用前 `num_gpus` 张卡；否则 `gpu_ids` 是有序候选池，实际选择其中前 `num_gpus` 项。推理组批选项按每个模型 worker 独立生效。Benchmark 专属筛选条件和断点续评规则请参阅 [LIBERO](../benchmark/libero_zh.md)、[LIBERO-Plus](../benchmark/libero_plus_zh.md)、[RoboTwin](../benchmark/robotwin_zh.md) 和 [RoboCasa365](../benchmark/robocasa_zh.md) 指南。

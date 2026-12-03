@@ -33,7 +33,7 @@ python experiments/robocasa/run_robocasa_manager.py \
   EVALUATION.dataset_stats_path=./runs/robocasa_easywam_mot_wan22/<run-id>/dataset_stats.json
 ```
 
-The default is 8 GPUs, two model workers per GPU, 20 rollout actors per worker, inference batches up to 16, a 5 ms batching window, a 32-action prediction horizon, and replanning every 16 actions. These defaults are resource-intensive; reduce `workers_per_gpu`, `env_num_per_worker`, and `inference_batch_size` together when memory is limited. With `MULTIRUN.gpu_ids=null`, the first `num_gpus` devices are used; otherwise the first `num_gpus` entries of the ordered `gpu_ids` candidate pool are selected. Workers are assigned to the selected GPUs in round-robin order. Every worker loads its own model and owns an independent dynamic inference batcher, so increasing `workers_per_gpu` also increases GPU memory use.
+The default is 8 GPUs, five model workers per GPU, up to 80 simulator environments per GPU, inference batches up to 4, a 3 ms batching window, a 32-action prediction horizon, and replanning every 16 actions. These defaults are resource-intensive; reduce `workers_per_gpu`, `sim_envs_per_gpu`, and `inference_batch_size` together when memory is limited. With `MULTIRUN.gpu_ids=null`, the first `num_gpus` devices are used; otherwise the first `num_gpus` entries of the ordered `gpu_ids` candidate pool are selected. Workers are assigned to the selected GPUs in round-robin order. Every worker loads its own model and owns an independent dynamic inference batcher, so increasing `workers_per_gpu` also increases GPU memory use.
 
 Useful overrides:
 
@@ -44,7 +44,7 @@ python experiments/robocasa/run_robocasa_manager.py \
   EVALUATION.dataset_stats_path=<dataset_stats.json> \
   'MULTIRUN.task_sets=[atomic_seen]' MULTIRUN.num_gpus=4 \
   'MULTIRUN.gpu_ids=[1,3,5,7]' \
-  MULTIRUN.workers_per_gpu=2 MULTIRUN.env_num_per_worker=4 \
+  MULTIRUN.workers_per_gpu=2 MULTIRUN.sim_envs_per_gpu=8 \
   MULTIRUN.inference_batch_size=4
 
 # Evaluate one task

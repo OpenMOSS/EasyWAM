@@ -16,6 +16,7 @@ from data.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from data.lerobot.lerobot.datasets.utils import load_info
 from data.lerobot.text_embedding_cache import (
     build_text_embedding_payload,
+    load_text_embedding_cache,
     prompt_hash,
     text_embedding_cache_filename,
 )
@@ -294,12 +295,27 @@ def main(cfg: DictConfig):
     }
     local_prompts = prompts[rank::world_size] if is_distributed else prompts
     fully_cached_local = 0
+    invalid_local = 0
+    validated_paths: set[Path] = set()
     if not overwrite:
         prompts_to_encode: list[str] = []
         for prompt in local_prompts:
             hashed = prompt_hash(prompt)
             filename = _cache_filename(hashed, context_len, enc_id, torch_dtype)
-            if all((cache_dir / filename).is_file() for cache_dir in cache_dirs):
+            paths = [cache_dir / filename for cache_dir in cache_dirs]
+            for path in paths:
+                if path.is_file():
+                    try:
+                        load_text_embedding_cache(
+                            path, context_len, enc_id, hashed, expected_dtype=torch_dtype
+                        )
+                    except Exception as exc:
+                        # All distributed ranks must reach the count collective.
+                        invalid_local += 1
+                        logger.error("Invalid text cache %s: %s", path, exc)
+                    else:
+                        validated_paths.add(path)
+            if all(path in validated_paths for path in paths):
                 fully_cached_local += 1
                 for cache_dir in cache_dirs:
                     stats[str(cache_dir)]["skip"] += 1
@@ -310,18 +326,24 @@ def main(cfg: DictConfig):
     prompts_encoded_local = len(local_prompts)
     prompts_encoded_global = prompts_encoded_local
     fully_cached_global = fully_cached_local
+    invalid_global = invalid_local
     if is_distributed:
         reduce_device = (
             torch.device(device) if device.startswith("cuda") else torch.device("cpu")
         )
         count_tensor = torch.tensor(
-            [prompts_encoded_local, fully_cached_local],
+            [prompts_encoded_local, fully_cached_local, invalid_local],
             device=reduce_device,
             dtype=torch.long,
         )
         dist.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
         prompts_encoded_global = int(count_tensor[0].item())
         fully_cached_global = int(count_tensor[1].item())
+        invalid_global = int(count_tensor[2].item())
+    if invalid_global:
+        if is_distributed:
+            dist.destroy_process_group()
+        raise ValueError("Invalid existing text embeddings. Regenerate them with overwrite=true.")
     if (not is_distributed) or rank == 0:
         logger.info(
             "Per-prompt cache: required=%d cached=%d to_encode=%d overwrite=%s",
@@ -395,7 +417,7 @@ def main(cfg: DictConfig):
                         cache_path = cache_dir / filename
                         key = str(cache_dir)
                         exists = cache_path.exists()
-                        if exists and not overwrite:
+                        if cache_path in validated_paths:
                             stats[key]["skip"] += 1
                             continue
                         if exists:

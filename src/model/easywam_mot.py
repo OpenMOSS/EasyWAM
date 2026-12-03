@@ -5,16 +5,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from model.helpers.static_cache import cache_static_method
-from utils.logging_config import get_logger
 
 from .backbone.protocol import BLOCK_PROTOCOL_STAGED
 from .component.action_dit import (
     ActionDiT,
     StateEncoder,
     normalize_state_position,
-    validate_checkpoint_state_position,
     policy_action_config,
-    validate_policy_action_config,
 )
 from .component.attention import (
     AttentionSegment,
@@ -37,9 +34,8 @@ from .helpers.batching import (
     validate_batch_inputs,
 )
 from .helpers import endpoint
+from .helpers.checkpoint import load_policy_checkpoint
 from .schedulers.scheduler_continuous import ContinuousFlowMatchScheduler
-
-logger = get_logger(__name__)
 
 
 class EasyWAMMoT(torch.nn.Module):
@@ -1557,83 +1553,9 @@ class EasyWAMMoT(torch.nn.Module):
         torch.save(payload, path)
 
     def load_checkpoint(self, path, optimizer=None, merge_lora: bool = False):
-        payload = torch.load(path, map_location="cpu", mmap=True)
-        validate_checkpoint_state_position(payload, self.state_position)
-        validate_policy_action_config(self, payload)
-        if endpoint.enabled(self):
-            endpoint.validate_structure(self, payload)
-        checkpoint_backbone = payload.get("backbone_name")
-        if (
-            checkpoint_backbone is not None
-            and checkpoint_backbone != self.backbone_name
-        ):
-            raise ValueError(
-                f"Checkpoint backbone {checkpoint_backbone!r} does not match model backbone "
-                f"{self.backbone_name!r}."
-            )
-        checkpoint_variant = payload.get("model_variant")
-        if checkpoint_variant is not None and checkpoint_variant != self.model_variant:
-            raise ValueError(
-                f"Checkpoint model variant {checkpoint_variant!r} does not match current "
-                f"model variant {self.model_variant!r}."
-            )
-        is_lora_payload = payload.get("format") == "trainable_lora"
-        if is_lora_payload:
-            from .component.lora import load_lora_model_checkpoint_state
-
-            load_lora_model_checkpoint_state(
-                self,
-                payload,
-                merge_after_load=bool(merge_lora),
-            )
-        elif "mot" in payload:
-            if any(
-                hasattr(module, "_easywam_lora_config") for module in self.mot.modules()
-            ):
-                from .component.lora import load_standard_state_dict
-
-                load_standard_state_dict(
-                    self.mot,
-                    payload["mot"],
-                    strict=False,
-                )
-            else:
-                self.mot.load_state_dict(
-                    payload["mot"],
-                    strict=False,
-                )
-        elif "dit" in payload:
-            logger.warning(
-                "Loading an older `dit` checkpoint into the video expert only."
-            )
-            if hasattr(self.video_expert, "_easywam_lora_config"):
-                from .component.lora import load_standard_state_dict
-
-                load_standard_state_dict(
-                    self.video_expert, payload["dit"], strict=False
-                )
-            else:
-                self.video_expert.load_state_dict(payload["dit"], strict=False)
-        else:
-            raise ValueError(f"Checkpoint missing both `mot` and `dit` keys: {path}")
-        if not is_lora_payload and self.state_encoder is not None:
-            if "state_encoder" in payload:
-                self.state_encoder.load_state_dict(
-                    payload["state_encoder"], strict=True
-                )
-            else:
-                logger.warning(
-                    "Checkpoint has no `state_encoder` weights; keeping current `state_encoder` params."
-                )
-        elif "state_encoder" in payload:
-            logger.warning(
-                "Checkpoint contains `state_encoder` weights but current model has `state_dim=None`; ignoring."
-            )
-
-        if optimizer is not None and "optimizer" in payload:
-            optimizer.load_state_dict(payload["optimizer"])
-
-        return payload
+        return load_policy_checkpoint(
+            self, path, weights_key="mot", optimizer=optimizer, merge_lora=merge_lora
+        )
 
     def forward(self, sample):
         return self.training_loss(sample)

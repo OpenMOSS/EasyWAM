@@ -63,49 +63,32 @@ def validate_text_embedding_payload(
     *,
     expected_context_len: int,
     expected_encoder_id: str,
-    expected_prompt_hash: str | None = None,
+    expected_prompt_hash: str,
     expected_dtype: torch.dtype | None = None,
 ) -> None:
     if not isinstance(payload, dict):
         raise TypeError(
             f"Text embedding cache must contain a dict, got {type(payload).__name__}."
         )
-    required = {"context", "mask"}
+    required = {"context", "mask", "format_version", "encoder_id", "context_len", "prompt_hash"}
     missing = required.difference(payload)
     if missing:
-        raise KeyError(f"Text embedding cache is missing fields: {sorted(missing)}.")
-    if (
-        "format_version" in payload
-        and int(payload["format_version"]) != TEXT_EMBEDDING_CACHE_VERSION
-    ):
         raise ValueError(
-            "Text embedding cache format version mismatch: "
-            f"expected {TEXT_EMBEDDING_CACHE_VERSION}, got {payload['format_version']}. "
+            f"Text embedding cache is missing fields: {sorted(missing)}. "
             "Regenerate text embeddings with overwrite=true."
         )
-    if "encoder_id" in payload and str(payload["encoder_id"]) != str(
-        expected_encoder_id
+    for field, expected, label in (
+        ("format_version", TEXT_EMBEDDING_CACHE_VERSION, "format version"),
+        ("encoder_id", expected_encoder_id, "encoder"),
+        ("context_len", expected_context_len, "context length"),
+        ("prompt_hash", expected_prompt_hash, "prompt hash"),
     ):
-        raise ValueError(
-            "Text embedding cache encoder mismatch: "
-            f"expected {expected_encoder_id}, got {payload['encoder_id']}."
-        )
-    if "context_len" in payload and int(payload["context_len"]) != int(
-        expected_context_len
-    ):
-        raise ValueError(
-            "Text embedding cache context length mismatch: "
-            f"expected {expected_context_len}, got {payload['context_len']}."
-        )
-    if (
-        expected_prompt_hash is not None
-        and "prompt_hash" in payload
-        and str(payload["prompt_hash"]) != str(expected_prompt_hash)
-    ):
-        raise ValueError(
-            "Text embedding cache prompt hash mismatch: "
-            f"expected {expected_prompt_hash}, got {payload['prompt_hash']}."
-        )
+        actual = payload[field]
+        if type(actual) is not type(expected) or actual != expected:
+            raise ValueError(
+                f"Text embedding cache {label} mismatch: expected {expected}, got {actual}. "
+                "Regenerate text embeddings with overwrite=true."
+            )
 
     context = payload["context"]
     mask = payload["mask"]
@@ -142,7 +125,7 @@ def load_text_embedding_cache(
     cache_path: str | Path,
     context_len: int,
     encoder_id: str,
-    prompt_digest: str | None = None,
+    prompt_digest: str,
     *,
     expected_dtype: torch.dtype | None = None,
 ) -> dict[str, Any]:

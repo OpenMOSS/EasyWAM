@@ -16,11 +16,11 @@ model:
 
 EVALUATION:
   robotwin_root: third_party/RoboTwin
+  eval_script: scripts/eval_policy_xpolicylab.py
   policy_name: easywam_policy
   env_cfg_type: arx_x5
   action_type: joint
   task_name: null
-  task_config: demo_randomized
   instruction_type: null
   eval_num_episodes: 100
   output_dir: ./evaluate_results/robotwin/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
@@ -46,11 +46,11 @@ EVALUATION:
   device: cuda
 
 MULTIRUN:
-  enabled: false
+  task_configs: [demo_clean, demo_randomized]
   num_gpus: 8
   gpu_ids: null
   workers_per_gpu: 5
-  env_num_per_worker: 16
+  sim_envs_per_gpu: 80
   inference_batch_size: 4
   inference_batch_wait_ms: 3
   prompt_cache_size: 20
@@ -58,7 +58,6 @@ MULTIRUN:
 # Internal worker arguments populated by run_robotwin_manager.py.
 WORKER:
   task_file: null
-  task_cursor: null
   worker_index: 0
 
 hydra:

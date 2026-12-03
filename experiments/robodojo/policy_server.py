@@ -1,20 +1,38 @@
-"""Session-aware EasyWAM policy server for RoboDojo's XPolicyLab client."""
+"""Session-aware EasyWAM policy server for the RoboDojo XPolicyLab client."""
 
 from __future__ import annotations
 
 import argparse
-import ast
 import asyncio
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-import yaml
+import json
+from omegaconf import DictConfig, OmegaConf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+for path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from utils.config_resolvers import register_default_resolvers
+
+
+def policy_config(cfg: DictConfig, checkpoint: Path, dataset_stats: Path) -> str:
+    register_default_resolvers()
+    values = OmegaConf.to_container(cfg, resolve=True)
+    values["ckpt"] = str(checkpoint)
+    values["EVALUATION"]["dataset_stats_path"] = str(dataset_stats)
+    return json.dumps(values)
+
+
+def server_command(sim_root: Path, port: int, config: str) -> list[str]:
+    return [
+        sys.executable, "-u", str(Path(__file__).resolve()),
+        "--sim-root", str(sim_root), "--port", str(port), "--config", config,
+    ]
 
 
 def _session_id(frame: Any) -> str:
@@ -24,24 +42,6 @@ def _session_id(frame: Any) -> str:
         or frame.action_case_id
         or "robodojo-default"
     )
-
-
-def _parse_value(value: str) -> Any:
-    try:
-        return ast.literal_eval(value)
-    except (ValueError, SyntaxError):
-        return value
-
-
-def _load_config(path: Path, overrides: list[str]) -> dict[str, Any]:
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    if not isinstance(payload, dict):
-        raise ValueError(f"Policy config must be a mapping: {path}")
-    if len(overrides) % 2:
-        raise ValueError("--overrides expects KEY VALUE pairs.")
-    for key, value in zip(overrides[::2], overrides[1::2]):
-        payload[key.lstrip("-")] = _parse_value(value)
-    return payload
 
 
 def _install_xpolicylab_path(sim_root: Path) -> None:
@@ -111,21 +111,20 @@ def _server_class():
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--robodojo-root", type=Path, required=True)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--sim-root", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--overrides", nargs=argparse.REMAINDER, default=[])
+    parser.add_argument("--config", required=True)
     args = parser.parse_args()
 
-    sim_root = args.robodojo_root.expanduser().resolve()
+    sim_root = args.sim_root.expanduser().resolve()
     _install_xpolicylab_path(sim_root)
-    config = _load_config(args.config.expanduser().resolve(), args.overrides)
+    config = OmegaConf.create(json.loads(args.config))
 
     from client_server.ws.model_server import PolicyServerConfig
-    from experiments.robodojo.easywam_policy.deploy_policy import get_model
+    from experiments.robodojo.policy import XPolicyLabPolicy
 
-    model = get_model(config)
+    model = XPolicyLabPolicy(config)
     server_type = _server_class()
     server = server_type(
         model,

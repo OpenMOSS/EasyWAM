@@ -249,11 +249,7 @@ def normalize_state_position(value: str) -> str:
 def validate_checkpoint_state_position(payload: dict, current_position: str) -> None:
     checkpoint_position = payload.get("state_position")
     if checkpoint_position is None:
-        logger.warning(
-            "Checkpoint has no state_position metadata; using configured value %r.",
-            current_position,
-        )
-        return
+        raise ValueError("Invalid checkpoint: missing state_position.")
     checkpoint_position = normalize_state_position(checkpoint_position)
     if checkpoint_position != current_position:
         raise ValueError(
@@ -1626,9 +1622,7 @@ def policy_action_config(model):
 
 
 def validate_policy_action_config(model, payload):
-    if "action_config" in payload and payload["action_config"] != policy_action_config(
-        model
-    ):
+    if "action_config" not in payload or payload["action_config"] != policy_action_config(model):
         raise ValueError(
             "Checkpoint ActionDiT configuration does not match the configured policy"
         )

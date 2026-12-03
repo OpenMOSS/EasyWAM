@@ -49,7 +49,7 @@ python experiments/vlabench/run_vlabench_manager.py \
 
 `task` 必须与训练架构一致，可选项目中的五个 `vlabench_easywam_*_wan22` 配方。示例读取下载数据集的统计；若训练使用了其他统计文件，须将 `EVALUATION.dataset_stats_path` 改为该训练配套文件。
 
-默认使用 1 张 GPU、每 GPU 一个模型进程及两个仿真 actor，动态推理 batch=2。可通过 `MULTIRUN.num_gpus`、`MULTIRUN.gpu_ids`、`MULTIRUN.env_num_per_worker` 和 `MULTIRUN.inference_batch_size` 调整。单任务连通性检查可在正式命令后追加 `'EVALUATION.tracks=[track_2_cross_category]' 'EVALUATION.tasks=[insert_flower]' EVALUATION.num_trials=1`；该检查仍使用真实模型和仿真，不代表完整测评。
+默认使用 1 张 GPU、每 GPU 一个模型进程及两个仿真 actor，动态推理 batch=2。可通过 `MULTIRUN.num_gpus`、`MULTIRUN.gpu_ids`、`MULTIRUN.sim_envs_per_gpu` 和 `MULTIRUN.inference_batch_size` 调整。单任务连通性检查可在正式命令后追加 `'EVALUATION.tracks=[track_2_cross_category]' 'EVALUATION.tasks=[insert_flower]' EVALUATION.num_trials=1`；该检查仍使用真实模型和仿真，不代表完整测评。
 
 ## 评测范围与结果
 

@@ -12,7 +12,6 @@ from hydra.utils import instantiate
 from data.lerobot.prompts import DEFAULT_PROMPT
 from data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from experiments.batched_inference import DynamicInferenceBatcher
-from experiments.vlabench.checkpoint import load_evaluation_checkpoint
 from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 from utils.pytorch_utils import mixed_precision_to_dtype, set_global_seed
 from experiments.vlabench.contract import image_tensor
@@ -74,7 +73,7 @@ class VLABenchRuntime:
         set_global_seed(int(cfg.seed))
         self.model = instantiate(cfg.model, device=str(evaluation.device),
                                  model_dtype=mixed_precision_to_dtype(str(cfg.mixed_precision)))
-        load_evaluation_checkpoint(self.model, checkpoint)
+        self.model.load_checkpoint(checkpoint, merge_lora=True)
         self.model.eval()
         configure_model_execution(self.model, vae_micro_batch_size=cfg.vae_micro_batch_size,
                                   inference_cross_kv_reuse=cfg.inference_cross_kv_reuse)

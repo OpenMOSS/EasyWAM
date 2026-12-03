@@ -5,23 +5,39 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
-import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
+from experiments.result_io import NumpyEncoder, write_json_atomic as _write_json
 from experiments.libero_plus.libero_plus_utils import (  # noqa: E402
     TaskSpec,
-    error_path,
-    is_valid_result,
     read_task_jsonl,
-    result_path,
 )
+
+
+def result_path(output_dir: Path, task: TaskSpec) -> Path:
+    return output_dir / "results" / task.suite / f"task_{task.task_id:04d}.json"
+
+
+def error_path(output_dir: Path, task: TaskSpec) -> Path:
+    return output_dir / "errors" / task.suite / f"task_{task.task_id:04d}.json"
+
+
+def is_valid_result(path: Path, task: TaskSpec) -> bool:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            result = json.load(f)
+        return (
+            result.get("task_suite") == task.suite
+            and int(result.get("task_id")) == task.task_id
+            and result.get("task_name") == task.task_name
+            and int(result.get("total_episodes")) == 1
+            and 0 <= int(result.get("successes")) <= 1
+        )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -29,16 +45,8 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.load(f)
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    try:
-        with temporary.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    _write_json(path, payload, indent=4, cls=NumpyEncoder)
 
 
 def _difficulty_label(value: int | None) -> str:
@@ -179,7 +187,7 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "infrastructure_errors": len(errors),
         "groups": summary_rows,
     }
-    _write_json_atomic(output_dir / "summary.json", summary_payload)
+    _write_json(output_dir / "summary.json", summary_payload, sort_keys=True)
 
     summary_columns = [
         "group_type",

@@ -4,23 +4,16 @@ from __future__ import annotations
 import csv
 import json
 import math
-import os
-import uuid
 from collections import defaultdict
 from pathlib import Path
+
+from experiments.result_io import write_json_atomic as _write_json
 
 METRICS = ("success_rate", "progress_score", "intention_score")
 
 
 def write_json_atomic(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
-    try:
-        temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_json(path, value, ensure_ascii=False, allow_nan=False, newline=True, sync=False)
 
 
 def result_path(output, job):
@@ -76,7 +69,7 @@ def _aggregate(records):
     return summary
 
 
-def summarize(output, jobs, fingerprint):
+def summarize_results(output, jobs, fingerprint):
     grouped = defaultdict(list)
     for job in jobs:
         grouped[(job["track"], job["task_name"])].append(read_result(output, job, fingerprint))

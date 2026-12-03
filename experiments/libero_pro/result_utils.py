@@ -5,25 +5,58 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
-import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
+from experiments.result_io import NumpyEncoder, write_json_atomic as _write_json
 from experiments.libero_pro.libero_pro_utils import (  # noqa: E402
     BASE_SUITES,
     PERTURBATION_SUFFIXES,
     TaskSpec,
-    error_path,
-    is_valid_result,
     read_task_jsonl,
-    result_path,
 )
+
+
+def result_path(output_dir: Path, task: TaskSpec) -> Path:
+    return (
+        output_dir
+        / "results"
+        / task.base_suite
+        / task.perturbation
+        / f"task_{task.task_id:02d}.json"
+    )
+
+
+def error_path(output_dir: Path, task: TaskSpec) -> Path:
+    return (
+        output_dir
+        / "errors"
+        / task.base_suite
+        / task.perturbation
+        / f"task_{task.task_id:02d}.json"
+    )
+
+
+def is_valid_result(path: Path, task: TaskSpec) -> bool:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            result = json.load(handle)
+        successes = int(result.get("successes"))
+        return (
+            result.get("task_suite") == task.suite
+            and result.get("base_suite") == task.base_suite
+            and result.get("perturbation") == task.perturbation
+            and int(result.get("task_id")) == task.task_id
+            and result.get("task_name") == task.task_name
+            and result.get("protocol") == task.protocol
+            and result.get("source_commit") == task.source_commit
+            and int(result.get("total_episodes")) == task.num_trials
+            and 0 <= successes <= task.num_trials
+        )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -31,16 +64,8 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.load(handle)
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    try:
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    _write_json(path, payload, indent=4, cls=NumpyEncoder)
 
 
 def _aggregate(
@@ -216,7 +241,7 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "leaderboard_average": leaderboard_average,
         "groups": summary_rows,
     }
-    _write_json_atomic(output_dir / "summary.json", summary_payload)
+    _write_json(output_dir / "summary.json", summary_payload, sort_keys=True)
 
     summary_columns = list(summary_rows[0]) if summary_rows else []
     with (output_dir / "summary.csv").open("w", encoding="utf-8", newline="") as handle:

@@ -5,16 +5,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from model.helpers.static_cache import cache_static_method
-from utils.logging_config import get_logger
 
 from .component.action_dit import (
     ActionDecoder,
     ActionEncoder,
     StateEncoder,
     normalize_state_position,
-    validate_checkpoint_state_position,
     policy_action_config,
-    validate_policy_action_config,
 )
 from .component.attention import (
     AttentionSegment,
@@ -24,6 +21,7 @@ from .component.attention import (
     prepare_key_padding_mask,
 )
 from .helpers import endpoint
+from .helpers.checkpoint import load_policy_checkpoint
 from .helpers.batching import (
     ActionInferenceResult,
     JointInferenceResult,
@@ -36,8 +34,6 @@ from .helpers.batching import (
     batch_single_state,
     validate_batch_inputs,
 )
-
-logger = get_logger(__name__)
 
 
 class EasyWAMUnified(nn.Module):
@@ -926,39 +922,9 @@ class EasyWAMUnified(nn.Module):
         torch.save(payload, path)
 
     def load_checkpoint(self, path, optimizer=None, merge_lora: bool = False):
-        from .component.lora import (
-            is_lora_checkpoint,
-            load_lora_model_checkpoint_state,
-            load_standard_state_dict,
+        return load_policy_checkpoint(
+            self, path, weights_key="dit", optimizer=optimizer, merge_lora=merge_lora
         )
-
-        payload = torch.load(path, map_location="cpu")
-        validate_checkpoint_state_position(payload, self.state_position)
-        validate_policy_action_config(self, payload)
-        if endpoint.enabled(self):
-            endpoint.validate_structure(self, payload)
-        checkpoint_backbone = payload.get("backbone_name")
-        if (
-            checkpoint_backbone is not None
-            and checkpoint_backbone != self.backbone_name
-        ):
-            raise ValueError(
-                f"Checkpoint backbone {checkpoint_backbone!r} does not match model backbone "
-                f"{self.backbone_name!r}."
-            )
-        if is_lora_checkpoint(payload):
-            load_lora_model_checkpoint_state(
-                self,
-                payload,
-                merge_after_load=bool(merge_lora),
-            )
-        elif "dit" in payload:
-            load_standard_state_dict(self.dit, payload["dit"], strict=False)
-        else:
-            self.load_state_dict(payload, strict=False)
-        if optimizer is not None and "optimizer" in payload:
-            optimizer.load_state_dict(payload["optimizer"])
-        return payload
 
     def forward(self, sample):
         return self.training_loss(sample)

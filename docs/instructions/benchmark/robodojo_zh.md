@@ -38,7 +38,9 @@ python experiments/robodojo/run_robodojo_manager.py \
   MULTIRUN.create_only=true
 ```
 
-默认在 8 张 GPU 上各加载一份模型，并各运行一个 Isaac Sim 进程。每个仿真进程绑定指定的物理 GPU，进程内使用 CUDA 设备 0。每个仿真进程使用上游配置的环境数（通常为 10；`_random` 配置由 RoboDojo 限制上限）。XPolicyLab 适配器开启进程内批量环境，同一模型 worker 也会动态合并多个客户端的推理请求。可根据显存调整 `MULTIRUN.inference_batch_size`、`MULTIRUN.inference_batch_wait_ms` 和 `EVALUATION.sim_num_envs`。
+默认在 8 张 GPU 上各加载一份模型，并各运行一个 Isaac Sim 进程。每个仿真进程绑定指定的物理 GPU，进程内使用 CUDA 设备 0。`MULTIRUN.sim_envs_per_gpu` 控制每个仿真进程请求的环境数，默认 10。`_random` 任务仍由 RoboDojo 限制上限。XPolicyLab 适配器开启进程内批量环境，同一模型 worker 也会动态合并多个客户端的推理请求。可根据显存调整 `MULTIRUN.inference_batch_size`、`MULTIRUN.inference_batch_wait_ms` 和 `MULTIRUN.sim_envs_per_gpu`。
+
+`EVALUATION.eval_script` 指定仿真评估脚本，可使用相对于仿真仓库根目录的路径或绝对路径。
 
 模型与仿真使用不同 GPU 池：
 
@@ -58,4 +60,4 @@ python experiments/robodojo/run_robodojo_manager.py \
   EVALUATION.eval_num_episodes=1 MULTIRUN.num_gpus=1
 ```
 
-官方 `_result.json` 和三相机视频保存在 `third_party/RoboDojo/eval_result/RoboDojo/`；EasyWAM 的日志、实际配置、`summary.json` 与 `summary.csv` 保存在 `evaluate_results/robodojo/<task>/<timestamp>/`。汇总中的 `success_rate` 和 `score` 使用与官方报告一致的百分比（0–100）。完整正式测评还会更新 RoboDojo 的 `_summary.md`。复用 `EVALUATION.output_dir=<existing-directory>` 即可跳过已有完整结果并续评。只有当前 Python 环境已安装 RoboDojo 和 Isaac Sim 时才设置 `EVALUATION.sim_env=null`。
+官方 `_result.json` 和三相机视频保存在 `third_party/RoboDojo/eval_result/RoboDojo/`；EasyWAM 的日志、实际配置、`summary.json` 与 `summary.csv` 保存在 `evaluate_results/robodojo/<task>/<timestamp>/`。汇总中的 `success_rate` 和 `score` 使用与官方报告一致的百分比（0–100）。完整正式测评还会更新 RoboDojo 的 `_summary.md`。复用 `EVALUATION.output_dir=<existing-directory>` 可以续评，EasyWAM 会跳过该目录 `results/` 下已有有效归档的任务。只有当前 Python 环境已安装 RoboDojo 和 Isaac Sim 时才设置 `EVALUATION.sim_env=null`。

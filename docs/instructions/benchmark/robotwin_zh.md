@@ -62,7 +62,7 @@ python experiments/robotwin/run_robotwin_manager.py \
   ckpt=<path/to/checkpoint.pt> \
   EVALUATION.dataset_stats_path=./data/robotwin2.0-lerobot-v3.0/dataset_stats.json \
   MULTIRUN.num_gpus=3 'MULTIRUN.gpu_ids=[0,2,4,6]' \
-  MULTIRUN.workers_per_gpu=2 MULTIRUN.env_num_per_worker=4 \
+  MULTIRUN.workers_per_gpu=2 MULTIRUN.sim_envs_per_gpu=8 \
   MULTIRUN.inference_batch_size=4 MULTIRUN.inference_batch_wait_ms=10
 ```
 
@@ -76,6 +76,8 @@ python experiments/robotwin/run_robotwin_manager.py \
   EVALUATION.instruction_type=seen
 ```
 
-manager 会依次评测每个任务的 `demo_clean` 和 `demo_randomized`。没有传入 instruction override 时，使用当前 RoboTwin 各任务配置声明的划分。`EVALUATION.eval_num_episodes` 控制每个阶段的 episode 数量，`EVALUATION.replan_steps` 控制重新规划前连续执行的预测动作数。
+默认情况下，manager 会将每个任务的 `demo_clean` 和 `demo_randomized` 各自入队，两个阶段可并行运行。用 `'MULTIRUN.task_configs=[demo_clean]'` 或 `'MULTIRUN.task_configs=[demo_randomized]'` 可只运行一个阶段，另一个阶段的汇总分数为空。没有传入 instruction override 时，使用当前 RoboTwin 各任务配置声明的划分。`EVALUATION.eval_num_episodes` 控制每个阶段的 episode 数量，`EVALUATION.replan_steps` 控制重新规划前连续执行的预测动作数。
 
-`MULTIRUN.gpu_ids=null` 时使用前 `num_gpus` 张卡；否则从有序的 `gpu_ids` 候选池中选择前 `num_gpus` 项。模型 worker 在选中的 GPU 间轮询分配。每个 worker 独立加载一份 EasyWAM，其 rollout 客户端使用相互隔离的 XPolicyLab 会话并共享该 worker 的动态推理 batcher；提高 `workers_per_gpu` 会增加模型显存占用。结果仍保存在 `evaluate_results/robotwin/<checkpoint-tag>/<timestamp>/`，其中包括上游产物、各阶段结果、worker 日志、`summary.json` 和 `summary.csv`。复用相同的 `EVALUATION.output_dir` 时，只续评尚无有效结果的阶段。
+`EVALUATION.eval_script` 指定仿真评估脚本，可使用相对于仿真仓库根目录的路径或绝对路径。
+
+`MULTIRUN.gpu_ids=null` 时使用前 `num_gpus` 张卡；否则从有序的 `gpu_ids` 候选池中选择前 `num_gpus` 项。模型 worker 在选中的 GPU 间轮询分配。每个 worker 独立加载一份 EasyWAM 并持有自己的推理组批器。仿真客户端从共享队列领取工作项，使用隔离的 XPolicyLab 会话连接健康的模型 worker。提高 `workers_per_gpu` 会增加模型显存占用。结果仍保存在 `evaluate_results/robotwin/<checkpoint-tag>/<timestamp>/`，其中包括上游产物、各阶段结果、worker 日志、`summary.json` 和 `summary.csv`。复用相同的 `EVALUATION.output_dir` 可以续评。阶段结果需要记录与配置一致的 episode 数和有效的成功率。

@@ -1,4 +1,4 @@
-"""MuJoCo rendering backend selection shared by LIBERO managers."""
+"""MuJoCo rendering backend selection for benchmark workers."""
 
 from __future__ import annotations
 

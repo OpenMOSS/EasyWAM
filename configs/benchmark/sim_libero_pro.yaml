@@ -15,8 +15,6 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
-  task_suite_name: libero_spatial_object
-  task_id: 0
   num_trials: 50
   output_dir: ./evaluate_results/libero_pro/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
   libero_pro_root: ./third_party/LIBERO-PRO
@@ -69,14 +67,13 @@ MULTIRUN:
   num_gpus: 4
   gpu_ids: null
   workers_per_gpu: 3
-  env_num_per_worker: 16
+  sim_envs_per_gpu: 48
   inference_batch_size: 4
   inference_batch_wait_ms: 10
   prompt_cache_size: 20
 
 WORKER:
   task_file: null
-  task_cursor: null
   worker_index: 0
 
 hydra:

@@ -9,18 +9,16 @@ from unittest import mock
 
 import yaml
 
+from experiments.result_io import write_jsonl
 from experiments.libero_pro.libero_pro_utils import (
     OFFICIAL_MAX_STEPS,
     PROTOCOL_ID,
     TaskSpec,
-    is_valid_result,
     prepare_runtime_config,
     registered_suite_name,
-    result_path,
     select_tasks,
-    write_jsonl,
 )
-from experiments.libero_pro.summarize_libero_pro import summarize_results
+from experiments.libero_pro.result_utils import result_path, is_valid_result, summarize_results
 
 
 def _task(
@@ -146,7 +144,7 @@ class LiberoProUtilsTest(unittest.TestCase):
             self.assertIn("1.0", leaderboard)
 
     def test_environment_language_is_used_as_prompt(self) -> None:
-        from experiments.libero import libero_utils
+        from experiments.libero_pro import libero_pro_utils
 
         fake_env = SimpleNamespace(
             language_instruction="grasp the crimson container",
@@ -158,9 +156,9 @@ class LiberoProUtilsTest(unittest.TestCase):
             bddl_file="task.bddl",
         )
         with mock.patch.object(
-            libero_utils, "get_libero_path", return_value="/data"
-        ), mock.patch.object(libero_utils, "LiberoEnvProcess", return_value=fake_env):
-            env, description = libero_utils.get_libero_env(
+            libero_pro_utils, "get_libero_path", return_value="/data"
+        ), mock.patch.object(libero_pro_utils, "LiberoEnvProcess", return_value=fake_env):
+            env, description = libero_pro_utils.get_libero_env(
                 task, 256, 7, prompt_source="environment_language"
             )
         self.assertIs(env, fake_env)

@@ -260,7 +260,7 @@ python experiments/robocasa/run_robocasa_manager.py \
   EVALUATION.dataset_stats_path=<path/to/dataset_stats.json>
 ```
 
-Evaluation concurrency is controlled by `MULTIRUN.num_gpus`, `MULTIRUN.gpu_ids`, `MULTIRUN.workers_per_gpu`, and `MULTIRUN.env_num_per_worker`. Every model worker loads its own model copy and owns an independent dynamic inference batcher, so increasing `workers_per_gpu` also increases GPU memory use. `MULTIRUN.inference_batch_size` and `MULTIRUN.inference_batch_wait_ms` apply per worker. See the data and benchmark guides for dataset layout, simulator installation, checkpoint examples, filtering, and resume behavior.
+Evaluation concurrency is controlled by `MULTIRUN.num_gpus`, `MULTIRUN.gpu_ids`, `MULTIRUN.workers_per_gpu`, and `MULTIRUN.sim_envs_per_gpu`. Every model worker loads its own model copy and owns an independent dynamic inference batcher, so increasing `workers_per_gpu` also increases GPU memory use. `MULTIRUN.inference_batch_size` and `MULTIRUN.inference_batch_wait_ms` apply per worker. See the data and benchmark guides for dataset layout, simulator installation, checkpoint examples, filtering, and resume behavior.
 
 ## 📚 Documentation
 

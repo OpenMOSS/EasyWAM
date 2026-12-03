@@ -121,3 +121,5 @@ Defaults come from the selected model recipe. Set a weight to `0` to disable tha
 | `detach_video_hidden` | `true` stops action-loss gradients through Hidden's visual features; `false` permits them. |
 | `projector_hidden_dim` | Hidden width of the state/action projection MLPs. |
 | `video_attention_mask_mode` | Visual attention layout where supported by the backbone; see its guide for available modes. |
+
+Use a checkpoint produced by the current policy saver. The loader validates the model metadata, weight keys, and tensor shapes before loading.

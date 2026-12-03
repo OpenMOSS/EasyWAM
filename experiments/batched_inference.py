@@ -4,13 +4,75 @@ import logging
 import queue
 import threading
 import time
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from experiments.prompt_context_cache import PromptContextCache
+
+class PromptContextCache:
+    """LRU cache for evaluation prompt embeddings on the model device."""
+
+    def __init__(self, model, max_entries: int = 1) -> None:
+        if max_entries <= 0:
+            raise ValueError("max_entries must be positive.")
+        self.model = model
+        self.max_entries = int(max_entries)
+        self._values: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self.encode_seconds = 0.0
+        self.encode_calls = 0
+
+    def get_many(self, prompts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        cached = {}
+        for prompt in dict.fromkeys(prompts):
+            if prompt in self._values:
+                self._values.move_to_end(prompt)
+                cached[prompt] = self._values[prompt]
+        missing = list(dict.fromkeys(prompt for prompt in prompts if prompt not in self._values))
+        fresh = {}
+        if missing:
+            started = time.perf_counter()
+            contexts, masks = self.model.encode_prompt(missing)
+            self.encode_calls += 1
+            if contexts.shape[0] != len(missing) or masks.shape[0] != len(missing):
+                raise ValueError("Text encoder batch size does not match prompt batch size.")
+            for index, prompt in enumerate(missing):
+                valid_positions = masks[index].to(dtype=torch.bool).nonzero(as_tuple=False)
+                length = int(valid_positions[-1].item()) + 1 if len(valid_positions) else 1
+                value = (
+                    contexts[index, :length].detach().to(
+                        device=self.model.device, dtype=self.model.torch_dtype
+                    ),
+                    masks[index, :length].detach().to(device=self.model.device, dtype=torch.bool),
+                )
+                fresh[prompt] = value
+                self._values[prompt] = value
+                self._values.move_to_end(prompt)
+            while len(self._values) > self.max_entries:
+                self._values.popitem(last=False)
+            self.encode_seconds += time.perf_counter() - started
+        values = []
+        for prompt in prompts:
+            if prompt in self._values:
+                self._values.move_to_end(prompt)
+                values.append(self._values[prompt])
+            elif prompt in cached:
+                values.append(cached[prompt])
+            else:
+                values.append(fresh[prompt])
+        max_length = max(value[0].shape[0] for value in values)
+        hidden_dim = values[0][0].shape[1]
+        contexts = values[0][0].new_zeros((len(values), max_length, hidden_dim))
+        masks = values[0][1].new_zeros((len(values), max_length))
+        for index, (context, mask) in enumerate(values):
+            length = context.shape[0]
+            if context.shape[1] != hidden_dim or mask.shape != (length,):
+                raise ValueError("Cached prompt context shapes are inconsistent.")
+            contexts[index, :length] = context
+            masks[index, :length] = mask
+        return contexts, masks
 
 
 @dataclass
@@ -42,6 +104,8 @@ class DynamicInferenceBatcher:
         self.wait_seconds = float(wait_ms) / 1000.0
         self.prompt_cache = PromptContextCache(model, max_entries=prompt_cache_size)
         self._queue: queue.Queue[_Request | None] = queue.Queue()
+        self._deferred: deque[_Request] = deque()
+        self._stopping = False
         self._closed = False
         self._thread = threading.Thread(target=self._run, name="dynamic-inference", daemon=True)
         self._lock = threading.Lock()
@@ -103,28 +167,33 @@ class DynamicInferenceBatcher:
 
     def _collect(self, first: _Request) -> list[_Request]:
         batch = [first]
-        deferred = []
-        stop_seen = False
-        deadline = time.perf_counter() + self.wait_seconds
+        remaining_requests = deque()
+        deadline = first.submitted_at + self.wait_seconds
         while len(batch) < self.max_batch_size:
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
+            if self._deferred:
+                item = self._deferred.popleft()
+            elif self._stopping:
                 break
-            try:
-                item = self._queue.get(timeout=remaining)
-            except queue.Empty:
-                break
+            else:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    try:
+                        item = self._queue.get(timeout=remaining)
+                    except queue.Empty:
+                        break
             if item is None:
-                stop_seen = True
+                self._stopping = True
                 break
             if item.key == first.key:
                 batch.append(item)
             else:
-                deferred.append(item)
-        for item in deferred:
-            self._queue.put(item)
-        if stop_seen:
-            self._queue.put(None)
+                remaining_requests.append(item)
+        remaining_requests.extend(self._deferred)
+        self._deferred = remaining_requests
         return batch
 
     def _execute(self, requests: list[_Request]) -> None:
@@ -186,7 +255,12 @@ class DynamicInferenceBatcher:
 
     def _run(self) -> None:
         while True:
-            first = self._queue.get()
+            if self._deferred:
+                first = self._deferred.popleft()
+            elif self._stopping:
+                return
+            else:
+                first = self._queue.get()
             if first is None:
                 return
             requests = self._collect(first)

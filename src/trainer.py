@@ -912,55 +912,25 @@ class EasyWAMTrainer:
         return {"weights_path": ckpt_path, "state_path": state_path}
 
     def load_training_state(self, state_dir: str):
-        self.accelerator.load_state(input_dir=state_dir)
         state_file = Path(state_dir) / "trainer_state.json"
-        if state_file.exists():
-            with open(state_file, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-            self.global_step = int(payload["global_step"])
+        with state_file.open(encoding="utf-8") as handle:
+            payload = json.load(handle)
+        fields = ("global_step", "epoch", "batch_in_epoch")
+        if not isinstance(payload, dict) or any(
+            type(payload.get(field)) is not int or payload[field] < 0 for field in fields
+        ):
+            raise ValueError(f"{state_file} must contain non-negative integers for {', '.join(fields)}.")
 
-            if "epoch" in payload and "batch_in_epoch" in payload:
-                self.epoch = int(payload["epoch"])
-                self.batch_in_epoch = int(payload["batch_in_epoch"])
-                self.train_sampler.set_epoch_offset(self.epoch)
-                self.train_sampler.set_resume_batch_offset(self.batch_in_epoch)
-                logger.info(
-                    "Restored dataloader progress: epoch=%d batch_in_epoch=%d sample_offset=%d",
-                    self.epoch,
-                    self.batch_in_epoch,
-                    self.batch_in_epoch
-                    * self.batch_size
-                    * self.accelerator.num_processes,
-                )
-            else:
-                self.epoch = 0
-                self.batch_in_epoch = 0
-                self.train_sampler.clear_resume_batch_offset()
-                logger.warning(
-                    "State file does not contain `epoch`/`batch_in_epoch`; "
-                    "optimizer/scheduler were restored, but dataloader progress resume is skipped."
-                )
-            self.accelerator.wait_for_everyone()
-            return
-
-        match = re.search(r"step[_-](\d+)$", str(state_dir).rstrip("/"))
-        if match:
-            self.global_step = int(match.group(1))
-        else:
-            self.global_step = 0
-        self.epoch = 0
-        self.batch_in_epoch = 0
-        self.train_sampler.clear_resume_batch_offset()
-        self.accelerator.wait_for_everyone()
+        self.accelerator.load_state(input_dir=state_dir)
+        self.global_step, self.epoch, self.batch_in_epoch = (payload[field] for field in fields)
+        self.train_sampler.set_epoch_offset(self.epoch)
+        self.train_sampler.set_resume_batch_offset(self.batch_in_epoch)
         logger.info(
-            "Loaded accelerate training state from %s at step=%d",
-            state_dir,
-            self.global_step,
+            "Restored dataloader progress: epoch=%d batch_in_epoch=%d sample_offset=%d",
+            self.epoch, self.batch_in_epoch,
+            self.batch_in_epoch * self.batch_size * self.accelerator.num_processes,
         )
-        logger.warning(
-            "State file `%s` is missing; dataloader progress resume is skipped.",
-            state_file,
-        )
+        self.accelerator.wait_for_everyone()
 
     def _accumulate_train_interval(
         self,

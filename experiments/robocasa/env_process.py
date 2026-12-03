@@ -103,6 +103,14 @@ def _environment_main(
                         "success": bool(info.get("success", False)),
                         "frame": _render_frame(observation) if return_render else None,
                     }
+                elif command == "step_chunk":
+                    for steps, action in enumerate(payload, start=1):
+                        observation, _, terminated, truncated, info = env.step(action)
+                        success = bool(info.get("success", False))
+                        if success or terminated or truncated:
+                            break
+                    finished = success or terminated or truncated
+                    result = (None if finished else observation, bool(finished), success, steps)
                 elif command == "close":
                     env.close()
                     env = None
@@ -218,6 +226,11 @@ class RoboCasaEnvProcess:
                 "return_render": return_render,
             },
         )
+
+    def step_chunk(self, actions):
+        if not actions:
+            raise ValueError("Action chunk must not be empty.")
+        return self._request("step_chunk", actions)
 
     def close(self) -> None:
         if self._closed:

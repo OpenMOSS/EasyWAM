@@ -38,7 +38,9 @@ python experiments/robodojo/run_robodojo_manager.py \
   MULTIRUN.create_only=true
 ```
 
-The default uses eight GPUs for both model and simulator workers, one model copy and one Isaac Sim process per GPU. Each simulator is pinned to its assigned physical GPU and uses local CUDA device 0. Each Isaac Sim process uses the upstream environment count (normally 10; `_random` layouts are capped by RoboDojo). The XPolicyLab adapter enables batched environments, while concurrent clients share each model worker's dynamic inference batcher. Tune `MULTIRUN.inference_batch_size`, `MULTIRUN.inference_batch_wait_ms`, and `EVALUATION.sim_num_envs` for the available memory.
+The default uses eight GPUs for both model and simulator workers, one model copy and one Isaac Sim process per GPU. Each simulator is pinned to its assigned physical GPU and uses local CUDA device 0. Each Isaac Sim process requests the environment count from `MULTIRUN.sim_envs_per_gpu` (10 by default). RoboDojo may cap `_random` layouts. The XPolicyLab adapter enables batched environments, while concurrent clients share each model worker's dynamic inference batcher. Tune `MULTIRUN.inference_batch_size`, `MULTIRUN.inference_batch_wait_ms`, and `MULTIRUN.sim_envs_per_gpu` for the available memory.
+
+`EVALUATION.eval_script` selects the simulator evaluator script, using a path relative to its checkout or an absolute path.
 
 Choose separate GPU pools when desired:
 
@@ -58,4 +60,4 @@ python experiments/robodojo/run_robodojo_manager.py \
   EVALUATION.eval_num_episodes=1 MULTIRUN.num_gpus=1
 ```
 
-The official `_result.json` and per-camera videos stay in `third_party/RoboDojo/eval_result/RoboDojo/`. EasyWAM writes logs, the resolved configuration, `summary.json`, and `summary.csv` to `evaluate_results/robodojo/<task>/<timestamp>/`. Summary `success_rate` and `score` values are percentages (0–100), matching RoboDojo's official report. A complete official run also refreshes RoboDojo's `_summary.md`. Reuse `EVALUATION.output_dir=<existing-directory>` to resume; jobs with a complete native result are skipped. Use `EVALUATION.sim_env=null` only if the current Python environment already contains RoboDojo and Isaac Sim.
+The official `_result.json` and per-camera videos stay in `third_party/RoboDojo/eval_result/RoboDojo/`. EasyWAM writes logs, the resolved configuration, `summary.json`, and `summary.csv` to `evaluate_results/robodojo/<task>/<timestamp>/`. Summary `success_rate` and `score` values are percentages (0–100), matching RoboDojo's official report. A complete official run also refreshes RoboDojo's `_summary.md`. Reuse `EVALUATION.output_dir=<existing-directory>` to resume. EasyWAM skips jobs with valid archives under that directory's `results/`. Use `EVALUATION.sim_env=null` only if the current Python environment already contains RoboDojo and Isaac Sim.

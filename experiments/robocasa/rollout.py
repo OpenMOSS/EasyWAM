@@ -1,9 +1,8 @@
-"""Single-task and reusable-runtime evaluation for RoboCasa365."""
+"""Task rollouts for RoboCasa365."""
 
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import os
 import sys
@@ -12,12 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import hydra
 import numpy as np
 import torch
 from accelerate import PartialState
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from tqdm import tqdm
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -30,21 +28,16 @@ from data.lerobot.processors.wam_processor import WAMProcessor  # noqa: E402
 from data.lerobot.prompts import DEFAULT_PROMPT  # noqa: E402
 from data.lerobot.utils.normalizer import load_dataset_stats_from_json  # noqa: E402
 from experiments.image_utils import rgb_to_tensor
-from experiments.prompt_context_cache import PromptContextCache  # noqa: E402
 from experiments.robocasa.env_process import CAMERA_KEYS, RoboCasaEnvProcess  # noqa: E402
+from experiments.local_policy import RemotePolicy
 from model.helpers.inference import (  # noqa: E402
     configure_inference_compile_from_config,
     configure_model_execution,
 )
-from utils.pytorch_utils import set_global_seed  # noqa: E402
 
-for name, resolver in (
-    ("eval", eval),
-    ("max", lambda x: max(x)),
-    ("split", lambda s, idx: s.split("/")[int(idx)]),
-):
-    if not OmegaConf.has_resolver(name):
-        OmegaConf.register_new_resolver(name, resolver)
+from utils.config_resolvers import register_default_resolvers
+
+register_default_resolvers()
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -59,25 +52,11 @@ STATE_KEYS = (
 
 @dataclass
 class RoboCasaEvalRuntime:
-    model: torch.nn.Module
+    model: torch.nn.Module | RemotePolicy | None
     processor: WAMProcessor
     action_horizon: int
     input_w: int
     input_h: int
-    model_device: str
-    prompt_cache: PromptContextCache
-    batcher: Any = None
-
-
-class NumpyEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, np.integer):
-            return int(obj)
-        if isinstance(obj, np.floating):
-            return float(obj)
-        if isinstance(obj, np.ndarray):
-            return obj.tolist()
-        return super().default(obj)
 
 
 def extract_robocasa_state(observation: dict[str, Any]) -> np.ndarray:
@@ -216,22 +195,8 @@ def _predict_action_chunk(
         )
 
     started = time.perf_counter()
-    if runtime.batcher is not None:
-        prediction = runtime.batcher.submit("action", prompt=prompt, **kwargs)
-        timing["prompt_encode_seconds"] += float(
-            prediction.get("prompt_encode_seconds", 0.0)
-        )
-    else:
-        context, context_mask = runtime.prompt_cache.get(prompt)
-        kwargs.update(
-            input_image=image.to(runtime.model_device, dtype=runtime.model.torch_dtype),
-            proprio=proprio.to(runtime.model_device, dtype=runtime.model.torch_dtype),
-            prompt=None,
-            context=context,
-            context_mask=context_mask,
-        )
-        with torch.inference_mode():
-            prediction = runtime.model.infer_action(**kwargs)
+    prediction = runtime.model.submit("action", prompt=prompt, **kwargs)
+    timing["prompt_encode_seconds"] += float(prediction.get("prompt_encode_seconds", 0.0))
     timing["inference_seconds"] += time.perf_counter() - started
 
     action = _denormalize_action(prediction["action"], runtime.processor)[0]
@@ -286,12 +251,26 @@ def run_single_episode(
     )
     success = False
     try:
-        for _ in range(env.horizon):
+        executed = 0
+        while executed < env.horizon:
             if not pending_actions:
                 chunk = _predict_action_chunk(observation, instruction, runtime, cfg, timing)
                 pending_actions.extend(chunk[:replan_steps])
                 if not pending_actions:
                     raise ValueError("Model returned an empty action chunk.")
+            if not collect_video:
+                actions = [robocasa_action_dict(action)
+                           for action in pending_actions[:env.horizon - executed]]
+                started = time.perf_counter()
+                observation, finished, success, steps = env.step_chunk(actions)
+                timing["simulation_seconds"] += time.perf_counter() - started
+                executed += steps
+                progress.update(steps)
+                pending_actions.clear()
+                if finished:
+                    break
+                continue
+            executed += 1
             action = pending_actions.pop(0)
             need_observation = not pending_actions
             started = time.perf_counter()
@@ -396,33 +375,34 @@ def evaluate_task_with_runtime(
     return results
 
 
-def build_eval_runtime(cfg: DictConfig) -> RoboCasaEvalRuntime:
-    partial_state = PartialState()
-    partial_state.config = cfg
+def build_eval_runtime(cfg: DictConfig, *, load_model: bool = True) -> RoboCasaEvalRuntime:
     if cfg.ckpt is None:
         raise ValueError("cfg.ckpt must not be None.")
     _video_mode(cfg)
 
-    model_device = str(
-        cfg.EVALUATION.get("device")
-        or ("cuda" if torch.cuda.is_available() else "cpu")
-    )
-    model = instantiate(
-        cfg.model,
-        model_dtype=_model_dtype(cfg.get("mixed_precision", "bf16")),
-        device=model_device,
-    )
-    model = configure_model_execution(
-        model,
-        vae_micro_batch_size=cfg.get("vae_micro_batch_size", 1),
-        inference_cross_kv_reuse=cfg.get("inference_cross_kv_reuse", True),
-    )
-    model.load_checkpoint(str(cfg.ckpt), merge_lora=True)
-    model = model.to(model_device).eval()
-    model = configure_inference_compile_from_config(model, cfg.EVALUATION)
-    model._eval_supports_num_video_frames = (
-        "num_video_frames" in inspect.signature(model.infer_action_batch).parameters
-    )
+    model = None
+    if load_model:
+        PartialState().config = cfg
+        model_device = str(
+            cfg.EVALUATION.get("device")
+            or ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        model = instantiate(
+            cfg.model,
+            model_dtype=_model_dtype(cfg.get("mixed_precision", "bf16")),
+            device=model_device,
+        )
+        model = configure_model_execution(
+            model,
+            vae_micro_batch_size=cfg.get("vae_micro_batch_size", 1),
+            inference_cross_kv_reuse=cfg.get("inference_cross_kv_reuse", True),
+        )
+        model.load_checkpoint(str(cfg.ckpt), merge_lora=True)
+        model = model.to(model_device).eval()
+        model = configure_inference_compile_from_config(model, cfg.EVALUATION)
+        model._eval_supports_num_video_frames = (
+            "num_video_frames" in inspect.signature(model.infer_action_batch).parameters
+        )
 
     dataset_stats_path = _resolve_dataset_stats_path(cfg)
     dataset_stats = load_dataset_stats_from_json(str(dataset_stats_path))
@@ -447,48 +427,4 @@ def build_eval_runtime(cfg: DictConfig) -> RoboCasaEvalRuntime:
         action_horizon=action_horizon,
         input_h=int(video_size[0]),
         input_w=int(video_size[1]),
-        model_device=model_device,
-        prompt_cache=PromptContextCache(model),
     )
-
-
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    try:
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, cls=NumpyEncoder)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-@hydra.main(
-    version_base="1.3",
-    config_path="../../configs",
-    config_name="benchmark/sim_robocasa.yaml",
-)
-def main(cfg: DictConfig) -> None:
-    if cfg.get("seed") is not None:
-        set_global_seed(int(cfg.seed), get_worker_init_fn=False)
-    if not cfg.EVALUATION.get("task_name"):
-        raise ValueError("EVALUATION.task_name is required for single-task evaluation.")
-    runtime = build_eval_runtime(cfg)
-    result = evaluate_task_with_runtime(cfg, runtime)
-    destination = (
-        Path(str(cfg.EVALUATION.output_dir))
-        / str(cfg.EVALUATION.task_set)
-        / str(cfg.EVALUATION.task_name)
-        / "result.json"
-    )
-    write_json_atomic(destination, result)
-    print(
-        f"{cfg.EVALUATION.task_name}: "
-        f"{result['successes']}/{result['total_episodes']} successes"
-    )
-
-
-if __name__ == "__main__":
-    main()

@@ -110,7 +110,7 @@ python experiments/libero_pro/run_libero_pro_manager.py \
 
 ## 并发、结果与续评
 
-`MULTIRUN.num_gpus`、`gpu_ids`、`workers_per_gpu`、`env_num_per_worker`、`inference_batch_size` 和 `inference_batch_wait_ms` 与其他 EasyWAM benchmark 含义一致。每个 model worker 独立加载模型，worker 内的 rollout actor 共享动态推理 batcher。
+`MULTIRUN.num_gpus`、`gpu_ids`、`workers_per_gpu`、`sim_envs_per_gpu`、`inference_batch_size` 和 `inference_batch_wait_ms` 与其他 EasyWAM benchmark 含义一致。每个 model worker 独立加载模型，仿真从共享队列领取任务，可以使用任意健康的模型 worker。
 
 结果写入 `evaluate_results/libero_pro/<task>/<timestamp>/`，包括任务清单、上游源码信息、隔离的运行时配置、worker 日志、逐任务结果、错误记录、`summary.json`、`summary.csv`、`task_results.csv` 和 `leaderboard.csv`。`leaderboard.csv` 使用 0–1 成功率，按四个 suite × 五类扰动输出官方矩阵和宏平均。
 

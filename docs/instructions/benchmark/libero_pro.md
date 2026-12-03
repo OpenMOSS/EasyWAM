@@ -110,7 +110,7 @@ Valid perturbations are `object`, `position`, `semantic`, `task`, and `environme
 
 ## Concurrency, results, and resume behavior
 
-`MULTIRUN.num_gpus`, `gpu_ids`, `workers_per_gpu`, `env_num_per_worker`, `inference_batch_size`, and `inference_batch_wait_ms` have the same meaning as in other EasyWAM managers. Every model worker loads its own model, while its rollout actors share a dynamic inference batcher.
+`MULTIRUN.num_gpus`, `gpu_ids`, `workers_per_gpu`, `sim_envs_per_gpu`, `inference_batch_size`, and `inference_batch_wait_ms` have the same meaning as in other EasyWAM managers. Each model worker loads its own model and batcher. Simulators claim work from the shared queue and can use any healthy model worker.
 
 Results are written under `evaluate_results/libero_pro/<task>/<timestamp>/`. Outputs include the task manifest, upstream source metadata, isolated runtime configuration, worker logs, per-task results, error records, `summary.json`, `summary.csv`, `task_results.csv`, and `leaderboard.csv`. The leaderboard uses normalized 0–1 success rates and contains the official four-suite by five-perturbation matrix plus macro averages.
 

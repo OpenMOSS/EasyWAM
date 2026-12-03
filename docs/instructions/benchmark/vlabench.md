@@ -49,7 +49,7 @@ python experiments/vlabench/run_vlabench_manager.py \
 
 The task must match the trained architecture; choose one of the five existing `vlabench_easywam_*_wan22` recipes. This example uses the downloaded dataset statistics. If training used different statistics, set `EVALUATION.dataset_stats_path` to that run's matching file.
 
-Defaults use one GPU with one model process and two simulator actors, with inference batch 2. Adjust `MULTIRUN.num_gpus`, `MULTIRUN.gpu_ids`, `MULTIRUN.env_num_per_worker`, and `MULTIRUN.inference_batch_size` as needed. For a single-task connectivity check, append `'EVALUATION.tracks=[track_2_cross_category]' 'EVALUATION.tasks=[insert_flower]' EVALUATION.num_trials=1` to the evaluation command. This still requires the real model and simulator and does not replace full evaluation.
+Defaults use one GPU with one model process and two simulator actors, with inference batch 2. Adjust `MULTIRUN.num_gpus`, `MULTIRUN.gpu_ids`, `MULTIRUN.sim_envs_per_gpu`, and `MULTIRUN.inference_batch_size` as needed. For a single-task connectivity check, append `'EVALUATION.tracks=[track_2_cross_category]' 'EVALUATION.tasks=[insert_flower]' EVALUATION.num_trials=1` to the evaluation command. This still requires the real model and simulator and does not replace full evaluation.
 
 ## Evaluation scope and results
 

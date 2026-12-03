@@ -121,3 +121,5 @@ loss:
 | `detach_video_hidden` | `true` 阻止动作损失通过 Hidden 的视觉特征反向传播；`false` 允许传播。 |
 | `projector_hidden_dim` | 状态和动作投影 MLP 的隐藏宽度。 |
 | `video_attention_mask_mode` | Backbone 支持的视觉注意力布局；可用模式见其指南。 |
+
+请使用当前策略保存接口生成的 checkpoint。加载前会校验模型元数据、权重键及张量形状。

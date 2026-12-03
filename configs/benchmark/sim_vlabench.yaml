@@ -56,7 +56,7 @@ MULTIRUN:
   num_gpus: 1
   gpu_ids: null
   workers_per_gpu: 1
-  env_num_per_worker: 2
+  sim_envs_per_gpu: 2
   inference_batch_size: 2
   inference_batch_wait_ms: 3
   prompt_cache_size: 20

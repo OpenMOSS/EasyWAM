@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-import socket
+import re
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,44 +17,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiments.robotwin.eval_robotwin_single import (  # noqa: E402
-    _model_overrides,
+from experiments.robotwin.robotwin_utils import (  # noqa: E402
     _resolve_dataset_stats_path,
     _resolve_path,
-)
-from experiments.robotwin.result_utils import valid_phase_result  # noqa: E402
-from experiments.robotwin.upstream import (  # noqa: E402
     build_eval_command,
-    normalize_phase_result,
     prepare_phase_root,
     optional_text,
     validate_robotwin_root,
 )
-from experiments.task_dispatch import FileTaskDispatcher  # noqa: E402
-
-SERVER_ENTRY = PROJECT_ROOT / "experiments" / "robotwin" / "policy_server.py"
-POLICY_CONFIG = (
-    PROJECT_ROOT / "experiments" / "robotwin" / "easywam_policy" / "deploy_policy.yml"
+from experiments.robotwin.result_utils import normalize_phase_result, valid_phase_result  # noqa: E402
+from experiments.rollout_pool import (
+    free_port,
+    RolloutDispatcher,
+    wait_for_server,
 )
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _wait_for_server(process: subprocess.Popen, port: int, timeout: float = 600) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"Model server exited with return code {process.returncode}.")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return
-        except OSError:
-            time.sleep(1)
-    raise TimeoutError(f"Timed out waiting for model server on port {port}.")
+from experiments.robotwin.policy_server import policy_config, server_command
 
 
 @hydra.main(
@@ -65,46 +41,81 @@ def _wait_for_server(process: subprocess.Popen, port: int, timeout: float = 600)
 )
 def main(cfg: DictConfig) -> None:
     task_file = cfg.WORKER.get("task_file")
-    cursor_file = cfg.WORKER.get("task_cursor")
-    if not task_file or not cursor_file:
-        raise ValueError("WORKER.task_file and WORKER.task_cursor are required.")
+    if not task_file:
+        raise ValueError("WORKER.task_file is required.")
     task_path = Path(str(task_file)).expanduser().resolve()
-    if not task_path.read_text(encoding="utf-8").strip():
-        return
-    dispatcher = FileTaskDispatcher(
-        task_path, Path(str(cursor_file)).expanduser().resolve()
-    )
-
     checkpoint = _resolve_path(str(cfg.ckpt), base=PROJECT_ROOT)
     robotwin_root = validate_robotwin_root(
-        _resolve_path(str(cfg.EVALUATION.robotwin_root), base=PROJECT_ROOT)
+        _resolve_path(str(cfg.EVALUATION.robotwin_root), base=PROJECT_ROOT),
+        str(cfg.EVALUATION.eval_script)
     )
-    dataset_stats = _resolve_dataset_stats_path(cfg, checkpoint)
     output_dir = Path(str(cfg.EVALUATION.output_dir)).expanduser().resolve()
     log_dir = output_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     worker_index = int(cfg.WORKER.worker_index)
-    port = _free_port()
-    common = _model_overrides(cfg, checkpoint, dataset_stats)
+    if os.environ.get("EASYWAM_POOL_ROLE") == "policy":
+        _serve(cfg, robotwin_root, checkpoint, output_dir, worker_index)
+        return
+
+    dispatcher = RolloutDispatcher(task_path)
+    if not dispatcher.tasks:
+        return
+    actor_count = int(os.environ["EASYWAM_ACTORS"])
+
+    def actor_main():
+        while True:
+            with dispatcher.job() as claimed:
+                if claimed is None:
+                    return
+                _, raw, endpoint = claimed
+                job = json.loads(raw)
+                task_name, phase = job["task_name"], job["phase"]
+                episodes = int(cfg.EVALUATION.eval_num_episodes)
+                if valid_phase_result(output_dir, task_name, phase, episodes):
+                    continue
+                port = int(Path(endpoint).read_text())
+                phase_root = output_dir / task_name / "upstream" / phase
+                prepare_phase_root(robotwin_root, phase_root)
+                previous = {path.resolve() for path in phase_root.rglob("_result.txt")}
+                client_cmd = build_eval_command(
+                    robotwin_root=robotwin_root, eval_script=str(cfg.EVALUATION.eval_script),
+                    task_name=task_name,
+                    task_config=job["task_config"], policy_name=str(cfg.EVALUATION.policy_name),
+                    checkpoint_tag=checkpoint.stem, host="127.0.0.1", port=port,
+                    env_cfg_type=str(cfg.EVALUATION.env_cfg_type),
+                    action_type=str(cfg.EVALUATION.action_type), seed=int(cfg.seed),
+                    episodes=episodes, instruction_type=optional_text(cfg.EVALUATION.instruction_type),
+                )
+                log = log_dir / f"worker_{worker_index:03d}_{task_name}_{phase}.log"
+                with log.open("w", encoding="utf-8") as handle:
+                    subprocess.run(client_cmd, cwd=phase_root, stdout=handle,
+                                   stderr=subprocess.STDOUT, check=True)
+                counts = re.findall(r"Final success rate: (\d+)/(\d+)", log.read_text(encoding="utf-8"))
+                if len(counts) != 1 or int(counts[0][1]) != episodes:
+                    raise RuntimeError(f"RoboTwin did not complete {episodes} episodes; inspect {log}")
+                normalize_phase_result(
+                    phase_root, previous_results=previous,
+                    canonical_result=output_dir / task_name / f"_result_{phase}.txt",
+                    episodes=episodes,
+                )
+
+    with ThreadPoolExecutor(max_workers=actor_count, thread_name_prefix="rollout") as executor:
+        futures = [executor.submit(actor_main) for _ in range(actor_count)]
+        for future in futures:
+            future.result()
+
+
+def _serve(cfg, robotwin_root, checkpoint, output_dir, worker_index):
+    port = free_port()
+    dataset_stats = _resolve_dataset_stats_path(cfg, checkpoint)
+    server_config = policy_config(cfg, checkpoint, dataset_stats)
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     env["PYTHONUNBUFFERED"] = "1"
-
+    log_dir = output_dir / "logs"
     server_log_path = log_dir / f"worker_{worker_index:03d}_server.log"
     with server_log_path.open("a", encoding="utf-8") as server_log:
-        server_cmd = [
-            sys.executable,
-            "-u",
-            str(SERVER_ENTRY),
-            "--robotwin-root",
-            str(robotwin_root),
-            "--config",
-            str(POLICY_CONFIG),
-            "--port",
-            str(port),
-            "--overrides",
-            *common,
-        ]
+        server_cmd = server_command(robotwin_root, port, server_config)
         server = subprocess.Popen(
             server_cmd,
             cwd=PROJECT_ROOT,
@@ -113,90 +124,14 @@ def main(cfg: DictConfig) -> None:
             stderr=subprocess.STDOUT,
         )
         try:
-            _wait_for_server(server, port)
-            actor_count = int(cfg.MULTIRUN.env_num_per_worker)
-            print(
-                f"Worker {worker_index} loaded one model for {actor_count} actors",
-                flush=True,
-            )
-
-            def actor_main(actor_index: int) -> None:
-                while True:
-                    claimed = dispatcher.claim_with_index()
-                    if claimed is None:
-                        return
-                    task_index, raw = claimed
-                    task_name = str(json.loads(raw)["task_name"])
-                    print(
-                        f"[Task {task_index + 1}/{len(dispatcher.tasks)}] "
-                        f"Actor {actor_index} started {task_name}",
-                        flush=True,
-                    )
-                    for phase, task_config in (
-                        ("clean", "demo_clean"),
-                        ("random", "demo_randomized"),
-                    ):
-                        if valid_phase_result(output_dir, task_name, phase):
-                            print(
-                                f"[Task {task_index + 1}/{len(dispatcher.tasks)}] "
-                                f"Actor {actor_index} skipped completed {task_name} {phase}",
-                                flush=True,
-                            )
-                            continue
-
-                        phase_root = output_dir / task_name / "upstream" / phase
-                        prepare_phase_root(robotwin_root, phase_root)
-                        previous = {
-                            path.resolve() for path in phase_root.rglob("_result.txt")
-                        }
-                        client_cmd = build_eval_command(
-                            robotwin_root=robotwin_root,
-                            task_name=task_name,
-                            task_config=task_config,
-                            policy_name=str(cfg.EVALUATION.policy_name),
-                            checkpoint_tag=checkpoint.stem,
-                            host="127.0.0.1",
-                            port=port,
-                            env_cfg_type=str(cfg.EVALUATION.env_cfg_type),
-                            action_type=str(cfg.EVALUATION.action_type),
-                            seed=int(cfg.seed),
-                            episodes=int(cfg.EVALUATION.eval_num_episodes),
-                            instruction_type=optional_text(
-                                cfg.EVALUATION.instruction_type
-                            ),
-                        )
-                        client_log_path = (
-                            log_dir
-                            / f"worker_{worker_index:03d}_{task_name}_{phase}.log"
-                        )
-                        with client_log_path.open("w", encoding="utf-8") as client_log:
-                            subprocess.run(
-                                client_cmd,
-                                cwd=phase_root,
-                                env=env,
-                                stdout=client_log,
-                                stderr=subprocess.STDOUT,
-                                check=True,
-                            )
-                        normalize_phase_result(
-                            phase_root,
-                            previous_results=previous,
-                            canonical_result=(
-                                output_dir / task_name / f"_result_{phase}.txt"
-                            ),
-                        )
-                        print(
-                            f"[Task {task_index + 1}/{len(dispatcher.tasks)}] "
-                            f"Actor {actor_index} completed {task_name} {phase}",
-                            flush=True,
-                        )
-
-            with ThreadPoolExecutor(
-                max_workers=actor_count, thread_name_prefix="rollout"
-            ) as executor:
-                futures = [executor.submit(actor_main, index) for index in range(actor_count)]
-                for future in futures:
-                    future.result()
+            wait_for_server(server, port)
+            endpoint = Path(os.environ["EASYWAM_POLICY_ENDPOINT"])
+            temporary = endpoint.with_suffix(".tmp")
+            temporary.write_text(str(port), encoding="utf-8")
+            temporary.replace(endpoint)
+            endpoint.with_suffix(".ready").touch()
+            if server.wait():
+                raise RuntimeError(f"Policy server exited; inspect {server_log_path}")
         finally:
             if server.poll() is None:
                 server.terminate()
