@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from hashlib import sha256
 from pathlib import Path
 
@@ -44,20 +43,9 @@ from experiments.rollout_pool import (
     free_port,
     resolve_gpu_ids,
     run_client_pool,
+    terminate_process_groups,
     wait_for_server,
 )
-
-
-def _terminate(processes: list[subprocess.Popen]) -> None:
-    for process in processes:
-        if process.poll() is None:
-            process.terminate()
-    for process in processes:
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
 
 
 def _run_client_with_retries(
@@ -69,26 +57,28 @@ def _run_client_with_retries(
     code = -1
     with log_path.open("w", encoding="utf-8") as log:
         for attempt in range(10):
-            if stop.is_set() or server.poll() is not None:
-                break
-            process = subprocess.Popen(
-                command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT
-            )
             with clients_lock:
+                if stop.is_set() or server.poll() is not None:
+                    break
+                process = subprocess.Popen(
+                    command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
                 clients.append(process)
             try:
                 while process.poll() is None:
-                    if server.poll() is not None or stop.is_set():
-                        process.terminate()
-                    time.sleep(2)
-                code = int(process.returncode)
+                    if server.poll() is not None or stop.wait(1):
+                        break
             finally:
                 with clients_lock:
-                    clients.remove(process)
+                    if process in clients:
+                        terminate_process_groups([process])
+                        clients.remove(process)
+            code = process.returncode
             if code not in (99, 134, 139) or stop.is_set() or server.poll() is not None:
                 break
             print(f"RoboDojo simulator restart {attempt + 1}/10 (exit={code})", flush=True)
-            time.sleep(5)
+            stop.wait(5)
     return code
 
 
@@ -176,6 +166,11 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
         summarize_results(output_dir, jobs, identities)
         return
 
+    seed = str(jobs[0]["seed"])
+    layout_root = root / "Assets/Eval_Layout/RoboDojo" / str(cfg.EVALUATION.env_cfg_type) / seed
+    if not layout_root.is_dir():
+        raise FileNotFoundError(f"RoboDojo evaluation layouts are missing under {layout_root}.")
+
     env_slots = build_worker_slots(
         num_gpus=len(env_ids), gpu_ids=env_ids, workers_per_gpu=1, pending_jobs=len(pending),
     )
@@ -200,6 +195,12 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
     clients_lock = threading.Lock()
     stop = threading.Event()
     ports: list[int] = []
+    def abort():
+        stop.set()
+        with clients_lock:
+            terminate_process_groups(clients)
+            clients.clear()
+
     try:
         for slot in policy_slots:
             port = free_port()
@@ -210,7 +211,10 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
             env["CUDA_VISIBLE_DEVICES"] = str(slot.gpu_id)
             env["PYTHONUNBUFFERED"] = "1"
             command = server_command(root, port, server_config)
-            server = subprocess.Popen(command, cwd=PROJECT_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+            server = subprocess.Popen(
+                command, cwd=PROJECT_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             servers.append(server)
         for server, port in zip(servers, ports):
             wait_for_server(server, port)
@@ -243,17 +247,10 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
                 identity = identities[task_name, row["layout_id"]]
                 write_json_atomic(layout_result_path(output_dir, identity), {**row, "job": identity})
 
-        def abort():
-            stop.set()
-            with clients_lock:
-                _terminate(list(clients))
-
         run_client_pool(pending, env_slots, dict(zip(map(str, ports), servers)), run_one, abort)
     finally:
-        stop.set()
-        with clients_lock:
-            _terminate(list(clients))
-        _terminate(servers)
+        abort()
+        terminate_process_groups(servers)
         for handle in handles:
             handle.close()
         rows = summarize_results(output_dir, jobs, identities)

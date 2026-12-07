@@ -2,6 +2,8 @@
 
 [English](libero.md) | [Benchmark 索引](README_zh.md) | [数据与训练指南](../data/libero_zh.md) | [返回项目 README](../../../README_zh.md)
 
+测评入口默认使用 `third_party/LIBERO`，并把仿真资产路径写入本次结果目录。使用其他 checkout 时设置 `EVALUATION.libero_root`。
+
 ## 安装
 
 在 EasyWAM 所在的 Python 3.10 环境中安装 LIBERO：

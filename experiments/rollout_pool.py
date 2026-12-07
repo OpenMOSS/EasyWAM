@@ -9,12 +9,16 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
 from typing import MutableMapping, Sequence
+
+
+STARTUP_TIMEOUT_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -89,9 +93,9 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def wait_for_server(process: subprocess.Popen, port: int, timeout: float = 600) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+def wait_for_server(process: subprocess.Popen, port: int, timeout: float = STARTUP_TIMEOUT_SECONDS) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"Policy server exited with status {process.returncode}.")
         try:
@@ -127,8 +131,10 @@ class WorkQueue:
         if count is not None:
             with closing(self.connect()) as db, db:
                 db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, pid INTEGER, "
-                           "policy TEXT, previous_policy TEXT, attempts INTEGER DEFAULT 0, done INTEGER DEFAULT 0)")
+                           "policy TEXT, previous_policy TEXT, attempts INTEGER DEFAULT 0, "
+                           "done INTEGER DEFAULT 0)")
                 db.executemany("INSERT INTO jobs(id) VALUES (?)", ((i,) for i in range(count)))
+                db.execute("CREATE TABLE simulators (pid INTEGER PRIMARY KEY, host_pid INTEGER)")
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=30)
@@ -146,6 +152,21 @@ class WorkQueue:
             db.execute("UPDATE jobs SET pid=?, policy=?, attempts=attempts+1 WHERE id=?",
                        (os.getpid(), policy, row[0]))
             return row[0], policy
+
+    def register_simulator(self, pid):
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT INTO simulators VALUES (?, ?)", (pid, os.getpid()))
+
+    def unregister_simulator(self, pid):
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM simulators WHERE pid=?", (pid,))
+
+    def kill_simulators(self, host_pid=None):
+        with closing(self.connect()) as db, db:
+            query, args = ("", ()) if host_pid is None else (" WHERE host_pid=?", (host_pid,))
+            for pid, in db.execute("SELECT pid FROM simulators" + query, args):
+                _signal_group(pid, signal.SIGKILL)
+            db.execute("DELETE FROM simulators" + query, args)
 
     def release(self, job_id: int, done: bool) -> bool:
         with closing(self.connect()) as db, db:
@@ -194,26 +215,49 @@ class RolloutDispatcher:
             self.queue.release(index, True)
 
 
-def _terminate_group(process):
+def _signal_group(pid, signum):
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(pid, signum)
     except ProcessLookupError:
         pass
+
+
+def terminate_process_groups(processes, *, grace_seconds=5):
+    """Stop session leaders and descendants, even if a leader already exited."""
+    processes = tuple(processes)
+
+    for process in processes:
+        _signal_group(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    for process in processes:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    for process in processes:
+        _signal_group(process.pid, signal.SIGKILL)
+    for process in processes:
+        process.wait()
+
+
+def run_eval_preflight(command, *, cwd=None, env=None):
+    """Run simulator checks in the same kind of process group as rollouts."""
+    process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
     try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
+        if code := process.wait():
+            raise subprocess.CalledProcessError(code, command)
+    finally:
+        terminate_process_groups([process])
 
 
 def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log_dir: Path,
                      configure_render=None):
     """Specs carry the existing Hydra command and benchmark-specific environment."""
     count = sum(bool(line.strip()) for line in task_file.read_text(encoding="utf-8").splitlines())
+    if count == 0:
+        return
+    if not specs or not env_slots:
+        raise ValueError("Evaluation requires policy and simulator workers.")
     with tempfile.TemporaryDirectory(prefix="easywam-", dir="/tmp") as runtime:
         root = Path(runtime)
         work = WorkQueue(root / "jobs.db", count)
@@ -242,18 +286,20 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
         try:
             for i, spec in enumerate(specs):
                 policy_processes[i] = launch(spec, "policy", i, EASYWAM_POLICY_ENDPOINT=endpoints[i])
-            deadline = time.monotonic() + 600
+            deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
             while True:
                 for i, process in list(policy_processes.items()):
                     timed_out = (time.monotonic() >= deadline
                                  and not Path(endpoints[i] + ".ready").exists())
                     if process.poll() is not None or timed_out:
-                        _terminate_group(process)
+                        terminate_process_groups([process])
                         Path(endpoints[i] + ".ready").unlink(missing_ok=True)
                         Path(endpoints[i]).unlink(missing_ok=True)
                         del policy_processes[i]
                         logging.error("Policy replica %s exited (%s)", i, process.returncode)
                 if not policy_processes:
+                    if work.remaining() == 0:
+                        break
                     raise RuntimeError(f"All policy replicas exited; see {log_dir}")
                 if any(Path(path + ".ready").exists() for path in endpoints):
                     for i, ((command, cwd, env), env_count) in enumerate(hosts):
@@ -275,7 +321,8 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
                         )
                 for i, process in list(sim_processes.items()):
                     if process.poll() is not None:
-                        _terminate_group(process)
+                        terminate_process_groups([process])
+                        work.kill_simulators(process.pid)
                         work.recover(process.pid)
                         del sim_processes[i]
                         if process.returncode:
@@ -288,19 +335,22 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
             if missing := work.remaining():
                 raise RuntimeError(f"{missing} work items failed; see {log_dir}")
         finally:
-            for process in [*sim_processes.values(), *policy_processes.values()]:
-                _terminate_group(process)
+            try:
+                terminate_process_groups([*sim_processes.values(), *policy_processes.values()])
+            finally:
+                work.kill_simulators()
 
 
 def run_client_pool(jobs, slots, policies, run_job, abort, on_error=None):
     """Schedule evaluators that already launch a subprocess per work item."""
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    stopping = threading.Event()
     with tempfile.TemporaryDirectory(prefix="easywam-") as directory:
         queue = WorkQueue(Path(directory) / "jobs.db", len(jobs))
 
         def actor(slot):
-            while True:
+            while not stopping.is_set():
                 ready = [endpoint for endpoint, process in policies.items() if process.poll() is None]
                 if not ready:
                     if queue.pending():
@@ -314,6 +364,8 @@ def run_client_pool(jobs, slots, policies, run_job, abort, on_error=None):
                     run_job(slot, index, jobs[index], endpoint, policies[endpoint])
                 except Exception as error:
                     exhausted = queue.release(index, False)
+                    if stopping.is_set():
+                        return
                     logging.exception("Work item %s failed", index)
                     if exhausted and on_error is not None:
                         on_error(index, jobs[index], error)
@@ -323,13 +375,41 @@ def run_client_pool(jobs, slots, policies, run_job, abort, on_error=None):
         with ThreadPoolExecutor(max_workers=len(slots)) as executor:
             futures = [executor.submit(actor, slot) for slot in slots]
             try:
-                for future in futures:
+                for future in as_completed(futures):
                     future.result()
             except BaseException:
+                stopping.set()
                 abort()
                 raise
         if missing := queue.remaining():
             raise RuntimeError(f"{missing} work items failed.")
+
+
+@contextmanager
+def _handle_shutdown_signals():
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signals = (*signals, signal.SIGHUP)
+    previous = {signum: signal.getsignal(signum) for signum in signals}
+
+    def stop(signum, _frame):
+        for handled in signals:
+            signal.signal(handled, signal.SIG_IGN)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    try:
+        for signum in signals:
+            signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 @contextmanager
@@ -349,7 +429,7 @@ def evaluation_directory(output_dir: Path, cfg, *, check_config: bool = True):
         multirun = values["MULTIRUN"]
         for key in ("num_gpus", "gpu_ids", "workers_per_gpu", "sim_envs_per_gpu", "policy_num_gpus",
                     "policy_gpu_ids", "env_num_gpus", "env_gpu_ids", "inference_batch_size",
-                    "inference_batch_wait_ms", "prompt_cache_size", "create_only",
+                    "inference_batch_wait_ms", "prompt_cache_size", "create_only", "sim_cpu_threads",
                     "task_file"):
             multirun.pop(key, None)
         return values
@@ -367,7 +447,8 @@ def evaluation_directory(output_dir: Path, cfg, *, check_config: bool = True):
             create_only = bool(cfg.MULTIRUN.get("create_only", False))
             if not planned_only and (create_only or identity(previous) != identity(cfg)):
                 raise ValueError(f"Evaluation config differs from {saved}; choose a new output_dir.")
-        yield
+        with _handle_shutdown_signals():
+            yield
 
 
 def configure_osmesa_worker_env(env: MutableMapping[str, str], _concurrent_envs: int) -> str:

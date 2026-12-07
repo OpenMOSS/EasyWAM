@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import sys
 import traceback
 from collections.abc import Iterator, Mapping
@@ -13,10 +14,12 @@ from contextlib import contextmanager
 from functools import wraps
 from importlib.metadata import version
 from multiprocessing.connection import Connection
+from pathlib import Path
 from typing import Any
 
 
 import numpy as np
+import yaml
 
 
 CAMERA_OBSERVATIONS = ("agentview_image", "robot0_eye_in_hand_image")
@@ -131,6 +134,37 @@ class ChunkCameraGate:
                 observables[name]._sensor = original
 
 
+def activate_checkout(source_root, config_dir, *, prepare=False):
+    """Make this run use its checkout and its own LIBERO asset paths."""
+    source = Path(source_root).expanduser().resolve()
+    benchmark = source / "libero/libero"
+    config_dir = Path(config_dir).resolve()
+    config = config_dir / "config.yaml"
+    if prepare:
+        entries = {
+            "benchmark_root": benchmark,
+            "bddl_files": benchmark / "bddl_files",
+            "init_states": benchmark / "init_files",
+            "assets": benchmark / "assets",
+            "datasets": source / "datasets",
+        }
+        for key in ("bddl_files", "init_states", "assets"):
+            if not entries[key].is_dir():
+                raise FileNotFoundError(f"LIBERO checkout is missing {entries[key]}.")
+        config_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir = config_dir.parent / "numba"
+        cache_dir.mkdir(exist_ok=True)
+        os.environ.setdefault("NUMBA_CACHE_DIR", str(cache_dir))
+        config.write_text(yaml.safe_dump({key: str(value) for key, value in entries.items()}), encoding="utf-8")
+    if not config.is_file():
+        raise FileNotFoundError(config)
+    pkg = sys.modules.get("libero.libero")
+    if pkg is not None and Path(pkg.__file__).resolve().parent != benchmark:
+        raise RuntimeError(f"LIBERO was already imported from {pkg.__file__}.")
+    sys.path.insert(0, str(source))
+    os.environ["LIBERO_CONFIG_PATH"] = str(config_dir)
+
+
 OBSERVATION_KEYS = (
     "agentview_image", "robot0_eye_in_hand_image", "robot0_eef_pos",
     "robot0_eef_quat", "robot0_gripper_qpos",
@@ -213,7 +247,10 @@ def _environment_main(
         observation = None
         gate_enabled = False
         while True:
-            command, payload = connection.recv()
+            try:
+                command, payload = connection.recv()
+            except EOFError:
+                break
             try:
                 if command == "start_episode":
                     state, actions, gate_enabled = payload
@@ -234,11 +271,6 @@ def _environment_main(
                         env, observation, payload, gate_enabled,
                     )
                     result = _policy_observation(observation), done, steps, terminated
-                elif command == "close":
-                    env.close()
-                    env = None
-                    connection.send(("ok", None))
-                    break
                 else:
                     raise ValueError(f"Unsupported environment command: {command}")
                 connection.send(("ok", result))
@@ -280,18 +312,15 @@ class LiberoEnvProcess:
             name=f"libero-env-{task_label}",
             daemon=True,
         )
-        self._process.start()
-        child_connection.close()
         try:
+            try:
+                self._process.start()
+            finally:
+                child_connection.close()
             metadata = self._receive("initialize")
             self.language_instruction = str(metadata["language_instruction"])
         except BaseException:
-            self._closed = True
-            self._connection.close()
-            self._process.join(timeout=1)
-            if self._process.is_alive():
-                self._process.terminate()
-                self._process.join(timeout=5)
+            self.close()
             raise
 
     def _process_failure(self, command: str) -> LiberoEnvProcessError:
@@ -344,13 +373,14 @@ class LiberoEnvProcess:
     def close(self) -> None:
         if self._closed:
             return
-        try:
-            if self._process.is_alive():
-                self._request("close")
-        finally:
-            self._closed = True
-            self._connection.close()
-            self._process.join(timeout=10)
-            if self._process.is_alive():
-                self._process.terminate()
-                self._process.join(timeout=5)
+        self._closed = True
+        self._connection.close()
+        if self._process.pid is None:
+            return
+        self._process.join(timeout=5)
+        if self._process.is_alive():
+            self._process.terminate()
+            self._process.join(timeout=2)
+        if self._process.is_alive():
+            self._process.kill()
+            self._process.join()

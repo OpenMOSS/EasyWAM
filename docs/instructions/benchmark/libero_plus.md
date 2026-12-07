@@ -2,6 +2,8 @@
 
 [中文](libero_plus_zh.md) | [Benchmark index](README.md) | [LIBERO data guide](../data/libero.md) | [Back to project README](../../../README.md)
 
+The manager uses `third_party/LIBERO-plus` by default and writes the simulator asset paths into the run directory. Set `EVALUATION.libero_root` to select another checkout.
+
 LIBERO-Plus is a robustness evaluation benchmark. EasyWAM evaluates a checkpoint trained on LIBERO; there is no separate LIBERO-Plus training task.
 
 ## Dedicated Environment

@@ -2,18 +2,14 @@
 
 [中文](robocasa_zh.md) | [Benchmark index](README.md) | [Data and training](../data/robocasa.md)
 
-Prepare the RoboCasa v1.0.1 simulator with the EGL cleanup and deterministic scenario-sampling patches. EasyWAM launches the simulator with its own Python interpreter.
-
-```bash
-roboscope build robocasa365 "$PWD/third_party/roboscope-runtime/robocasa365"
-```
+The simulator uses the existing checkout at `third_party/robocasa` and the active Python interpreter by default. Set `EVALUATION.robocasa_root` for a different checkout and `EVALUATION.sim_python` for an existing interpreter with RoboCasa dependencies and PandaOmron support.
 
 ```bash
 python experiments/robocasa/run_robocasa_manager.py \
   task=robocasa_easywam_mot_wan22 ckpt="$CHECKPOINT"
 ```
 
-Set `EVALUATION.robocasa_runtime` to use another prepared runtime and `EVALUATION.dataset_stats_path` to use a specific training statistics file.
+Use `EVALUATION.dataset_stats_path` to select the training statistics file.
 
 The default evaluates 50 episodes per task in the `pretrain` scene split, across the 18 atomic seen, 16 composite seen and 16 composite unseen tasks. Each task uses the v1.0.1 horizon. Five simulator slots retain their individual native reset streams. At each eight-action boundary, the worker applies the native group stop condition using the oldest of the two most recent success flags. Each episode is scored by whether it ever succeeded.
 

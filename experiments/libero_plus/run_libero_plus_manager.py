@@ -18,6 +18,7 @@ WORKER_ENTRY = PROJECT_ROOT / "experiments" / "libero_plus" / "eval_libero_plus_
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from experiments.libero.simulator import activate_checkout
 from experiments.libero_plus.libero_plus_utils import (  # noqa: E402
     get_max_steps,
     load_libero_plus_catalog,
@@ -177,6 +178,7 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("Official LIBERO-Plus evaluation requires EVALUATION.num_trials=1.")
     output_dir = _resolve_path(str(cfg.EVALUATION.output_dir))
     with evaluation_directory(output_dir, cfg):
+        activate_checkout(cfg.EVALUATION.libero_root, output_dir / "runtime/libero_config", prepare=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         suite_names = [str(value) for value in cfg.MULTIRUN.task_suite_names]

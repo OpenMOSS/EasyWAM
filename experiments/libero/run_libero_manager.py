@@ -12,9 +12,11 @@ from omegaconf import DictConfig, OmegaConf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKER_ENTRY = PROJECT_ROOT / "experiments" / "libero" / "eval_libero_worker.py"
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+for path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
+from experiments.libero.simulator import activate_checkout
 from experiments.rollout_pool import (
     build_pool_slots,
     configure_osmesa_worker_env,
@@ -98,6 +100,11 @@ def run_evaluation(cfg: DictConfig, groups, task_choice: str, output_dir: Path) 
     if not pending:
         summarize()
         return
+    if str(cfg.model.get("_target_", "")).startswith("runtime.create_easywam_"):
+        from model.helpers.checkpoint import check_policy_checkpoint_metadata
+
+        check_policy_checkpoint_metadata(str(cfg.ckpt))
+
     num_gpus = int(cfg.MULTIRUN.num_gpus)
     gpu_ids = resolve_gpu_ids(
         num_gpus=num_gpus,
@@ -170,6 +177,7 @@ def main(cfg: DictConfig) -> None:
         os.path.expanduser(os.path.expandvars(str(cfg.EVALUATION.output_dir)))
     ).resolve()
     with evaluation_directory(output_dir, cfg):
+        activate_checkout(cfg.EVALUATION.libero_root, output_dir / "runtime/libero_config", prepare=True)
         output_dir.mkdir(parents=True, exist_ok=True)
         task_file_cfg = cfg.MULTIRUN.get("task_file")
         task_file = (

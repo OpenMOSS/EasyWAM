@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import torch
 
 from ..component.action_dit import (
+    require_policy_action_config,
     validate_checkpoint_state_position,
     validate_policy_action_config,
 )
@@ -108,6 +109,17 @@ def validate_policy_checkpoint(model, payload, weights_key):
                 _check_state(model.state_encoder.state_dict(), payload.get("state_encoder"), "state_encoder")
             elif "state_encoder" in payload:
                 raise ValueError("Invalid checkpoint: the configured policy has no state encoder.")
+
+
+def check_policy_checkpoint_metadata(path):
+    """Check required metadata without materializing checkpoint tensors."""
+    payload = torch.load(path, map_location="meta", mmap=True, weights_only=True)
+    if not isinstance(payload, Mapping):
+        raise ValueError("Invalid checkpoint: expected an EasyWAM policy mapping.")
+    try:
+        require_policy_action_config(payload)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def load_policy_checkpoint(model, path, *, weights_key, optimizer=None, merge_lora=False):

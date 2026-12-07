@@ -16,7 +16,8 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
-  robocasa_runtime: ./third_party/roboscope-runtime/robocasa365
+  robocasa_root: ./third_party/robocasa
+  sim_python: null
   task_name: null
   split: pretrain
   num_trials: 50

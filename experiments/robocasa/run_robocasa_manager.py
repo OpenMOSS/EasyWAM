@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +21,7 @@ from experiments.rollout_pool import (
     configure_egl_worker_env,
     evaluation_directory,
     resolve_gpu_ids,
+    run_eval_preflight,
     run_worker_pools,
 )
 from experiments.robocasa.result_utils import summarize_results, task_result_path
@@ -213,12 +213,15 @@ def main(cfg: DictConfig) -> None:
         OmegaConf.save(cfg, output_dir / "manager_config.yaml")
         if bool(cfg.MULTIRUN.get("create_only", False)):
             return
-        runtime = Path(str(cfg.EVALUATION.robocasa_runtime)).expanduser().resolve()
+        source = Path(str(cfg.EVALUATION.robocasa_root)).expanduser().resolve()
+        if not (source / "robocasa/wrappers/gym_wrapper.py").is_file():
+            raise FileNotFoundError(f"RoboCasa Gym wrapper is missing under {source}.")
+        simulator_python = cfg.EVALUATION.sim_python or sys.executable
         environment = dict(os.environ, MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl")
-        environment.pop("PYTHONPATH", None)
-        subprocess.run(
-            [str(runtime / "env/bin/python"), str(WORKER_ENTRY.with_name("simulator.py")), "--verify"],
-            env=environment, check=True,
+        environment["PYTHONPATH"] = os.pathsep.join(filter(None, (str(source), environment.get("PYTHONPATH"))))
+        run_eval_preflight(
+            [str(Path(simulator_python).expanduser().absolute()), str(WORKER_ENTRY.with_name("simulator.py")), "--verify"],
+            env=environment,
         )
         task_choice = HydraConfig.get().runtime.choices.get("task")
         if not task_choice:

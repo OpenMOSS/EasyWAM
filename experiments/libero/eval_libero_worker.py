@@ -20,7 +20,7 @@ for path in (PROJECT_ROOT, SRC_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from libero.libero import benchmark
+from experiments.libero.simulator import activate_checkout
 
 from experiments.libero.libero_utils import get_libero_env
 from experiments.libero.rollout import (  # noqa: E402
@@ -48,6 +48,9 @@ def main(cfg: DictConfig) -> None:
     if os.environ.get("EASYWAM_POOL_ROLE") == "policy":
         serve_local_policy(cfg, build_eval_runtime)
         return
+    activate_checkout(cfg.EVALUATION.libero_root, output_dir / "runtime/libero_config")
+    from libero.libero import benchmark
+
     dispatcher = RolloutDispatcher(task_path)
     if not dispatcher.tasks:
         return
@@ -78,6 +81,7 @@ def main(cfg: DictConfig) -> None:
                         local_cfg.EVALUATION.task_id = task_id
                         local_cfg.EVALUATION.max_steps = job["max_steps"]
                     if task_key != (suite_name, task_id):
+                        task_key = None
                         environments.close()
                         initial_states = suite.get_task_init_states(task_id)
                         env, description = open_task_environment(local_cfg, suite.get_task(task_id), get_libero_env)
@@ -88,12 +92,17 @@ def main(cfg: DictConfig) -> None:
                         task_index + 1, len(dispatcher.tasks), actor_index, suite_name, task_id,
                         job["episode_id"],
                     )
-                    with connect_policy(endpoint) as policy:
-                        runtime = replace(base_runtime, model=policy)
-                        result = evaluate_task_episode(
-                            local_cfg, runtime, initial_states=initial_states, episode_id=job["episode_id"],
-                            env=env, task_description=description,
-                        )
+                    try:
+                        with connect_policy(endpoint) as policy:
+                            runtime = replace(base_runtime, model=policy)
+                            result = evaluate_task_episode(
+                                local_cfg, runtime, initial_states=initial_states, episode_id=job["episode_id"],
+                                env=env, task_description=description,
+                            )
+                    except Exception:
+                        task_key = None
+                        environments.close()
+                        raise
                     write_episode(output_dir, job, result)
                     logging.info(
                         "[Episode %d/%d] %s:%d:%d %s after %d steps (%.2fs)",

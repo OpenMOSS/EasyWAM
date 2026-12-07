@@ -1621,8 +1621,14 @@ def policy_action_config(model):
     return None if action is None else action.resolved_config
 
 
+def require_policy_action_config(payload):
+    if "action_config" not in payload:
+        raise ValueError("Invalid checkpoint: missing ActionDiT metadata (action_config).")
+
+
 def validate_policy_action_config(model, payload):
-    if "action_config" not in payload or payload["action_config"] != policy_action_config(model):
+    require_policy_action_config(payload)
+    if payload["action_config"] != policy_action_config(model):
         raise ValueError(
             "Checkpoint ActionDiT configuration does not match the configured policy"
         )

@@ -15,6 +15,7 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
+  libero_root: ./third_party/LIBERO-plus
   # The official LIBERO-Plus protocol evaluates every perturbation task once.
   num_trials: 1
   output_dir: ./evaluate_results/libero_plus/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
@@ -60,7 +61,7 @@ MULTIRUN:
   categories: null
   difficulty_levels: null
   task_ids: null
-  num_gpus: 4
+  num_gpus: 8
   gpu_ids: null
   workers_per_gpu: 5
   sim_envs_per_gpu: 80

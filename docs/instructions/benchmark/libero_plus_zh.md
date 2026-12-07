@@ -2,6 +2,8 @@
 
 [English](libero_plus.md) | [Benchmark 索引](README_zh.md) | [LIBERO 数据指南](../data/libero_zh.md) | [返回项目 README](../../../README_zh.md)
 
+测评入口默认使用 `third_party/LIBERO-plus`，并把仿真资产路径写入本次结果目录。使用其他 checkout 时设置 `EVALUATION.libero_root`。
+
 LIBERO-Plus 是鲁棒性评测 benchmark。EasyWAM 直接评测在 LIBERO 上训练得到的 checkpoint，不需要单独的 LIBERO-Plus 训练 task。
 
 ## 独立环境

@@ -2,6 +2,8 @@
 
 [中文](libero_zh.md) | [Benchmark index](README.md) | [Data and training guide](../data/libero.md) | [Back to project README](../../../README.md)
 
+The manager uses `third_party/LIBERO` by default and writes the simulator asset paths into the run directory. Set `EVALUATION.libero_root` to select another checkout.
+
 ## Installation
 
 Install LIBERO in the same Python 3.10 environment as EasyWAM:

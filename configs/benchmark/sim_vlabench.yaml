@@ -13,7 +13,7 @@ model:
 
 EVALUATION:
   vlabench_root: ./third_party/VLABench
-  sim_python: python
+  sim_python: null
   # OSMesa is the CPU-only software rendering option; EGL is useful on GPU hosts.
   render_backend: osmesa
   # Uniform official episode count; track 2 / insert_flower has only 10 configs.

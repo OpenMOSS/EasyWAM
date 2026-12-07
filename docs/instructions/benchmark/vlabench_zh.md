@@ -23,7 +23,7 @@ MUJOCO_GL=osmesa python third_party/VLABench/scripts/download_assets.py
 
 ```
 
-默认上游目录为 `third_party/VLABench`，改用其他目录时同步传入 `EVALUATION.vlabench_root`。模型与仿真均使用当前环境的 Python，无需设置 `EVALUATION.sim_python`。
+默认上游目录为 `third_party/VLABench`，改用其他目录时同步传入 `EVALUATION.vlabench_root`。模型与仿真默认使用当前环境的 Python，可用 `EVALUATION.sim_python` 指定已有的仿真解释器。
 
 默认使用 OSMesa 软件渲染，Linux 需安装系统 OSMesa 库；Ubuntu/Debian 可执行 `sudo apt-get install -y libosmesa6`。仿真资产与训练数据独立，下载需要数 GB 空间。训练数据及统计文件按[数据指南](../data/vlabench_zh.md)从 `OpenMOSS-Team/vlabench-lerobot-v3.0` 下载。
 

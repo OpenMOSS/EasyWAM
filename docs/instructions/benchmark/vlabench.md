@@ -23,7 +23,7 @@ MUJOCO_GL=osmesa python third_party/VLABench/scripts/download_assets.py
 
 ```
 
-The default checkout is `third_party/VLABench`; override `EVALUATION.vlabench_root` if you use another location. Both model serving and simulation use Python from the current environment; no `EVALUATION.sim_python` override is needed.
+The default checkout is `third_party/VLABench`; override `EVALUATION.vlabench_root` if you use another location. Both model serving and simulation use the current interpreter by default. Set `EVALUATION.sim_python` to use another existing simulator environment.
 
 The default OSMesa software renderer requires a system OSMesa library. On Ubuntu/Debian, install it with `sudo apt-get install -y libosmesa6`. Simulator assets require several GB and are separate from training data. Download training data and statistics from `OpenMOSS-Team/vlabench-lerobot-v3.0` following the [data guide](../data/vlabench.md).
 

@@ -35,15 +35,18 @@ class RoboCasaEnvProcessError(RuntimeError):
 
 
 def verify_runtime():
+    from importlib.metadata import version
+
+    from packaging.version import Version
+    if Version(version("robosuite")) < Version("1.5.0"):
+        raise RuntimeError(
+            "RoboCasa365 needs robosuite with PandaOmron. "
+            "Set EVALUATION.sim_python to the Python executable in your RoboCasa environment."
+        )
     from experiments.robocasa.robocasa_utils import validate_upstream
-    from robocasa.models.fixtures.counter import Counter
-    from robosuite.utils.binding_utils import MjRenderContext
+    import robocasa.wrappers.gym_wrapper  # noqa: F401
 
     validate_upstream()
-    if getattr(Counter, "_roboscope_reset_region_order", None) != "xml-insertion-v1":
-        raise ValueError("RoboCasa365 requires the deterministic scenario-sampling patch.")
-    if getattr(MjRenderContext, "_roboscope_owning_context_cleanup", None) != 2:
-        raise ValueError("RoboCasa365 requires the EGL context cleanup patch.")
 
 
 def _policy_observation(observation):
@@ -83,11 +86,6 @@ def _environment_main(stream, task, split, seed):
                 result = _policy_observation(observation)
             elif command == "step_group":
                 result = _step_group(env, payload)
-            elif command == "close":
-                env.close()
-                env = None
-                send(stream, ("ok", None), encode=pack)
-                break
             else:
                 raise ValueError(f"Unsupported RoboCasa command {command!r}.")
             send(stream, ("ok", result), encode=pack)
@@ -101,14 +99,16 @@ def _environment_main(stream, task, split, seed):
 
 
 class RoboCasaEnvProcess:
-    def __init__(self, task_name, split, seed, *, simulator_python):
+    def __init__(self, task_name, split, seed, *, simulator_python, source_root):
         self.task_name = task_name
         self.socket, child = socket.socketpair()
+        self.stream = None
+        self.process = None
         try:
             with child:
                 fd = child.fileno()
                 environment = os.environ.copy()
-                environment.pop("PYTHONPATH", None)
+                environment["PYTHONPATH"] = os.pathsep.join(filter(None, (str(source_root), environment.get("PYTHONPATH"))))
                 self.process = subprocess.Popen(
                     [str(simulator_python), "-u", __file__, str(fd), task_name, split, str(seed)],
                     env=environment, pass_fds=(fd,),
@@ -116,12 +116,7 @@ class RoboCasaEnvProcess:
             self.stream = self.socket.makefile("rwb")
             self.horizon = self._receive()
         except BaseException:
-            self.socket.close()
-            if hasattr(self, "stream"):
-                self.stream.close()
-            if hasattr(self, "process"):
-                self.process.kill()
-                self.process.wait()
+            self.close()
             raise
 
     def _receive(self):
@@ -144,17 +139,31 @@ class RoboCasaEnvProcess:
         return self._request("step_group", (actions, first_step, save_video))
 
     def close(self):
+        if self.socket.fileno() < 0:
+            return
         try:
-            if self.process.poll() is None:
-                self._request("close")
+            self.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            if self.stream is not None:
+                self.stream.close()
+        except OSError:
+            pass
         finally:
-            self.stream.close()
             self.socket.close()
+        if self.process is None:
+            return
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
             try:
-                self.process.wait(timeout=10)
+                self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+
 
 
 if __name__ == "__main__":

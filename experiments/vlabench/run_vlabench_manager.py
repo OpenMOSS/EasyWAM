@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -22,23 +23,15 @@ from experiments.rollout_pool import (
     evaluation_directory,
     free_port,
     resolve_gpu_ids,
+    run_eval_preflight,
     run_client_pool,
+    terminate_process_groups,
 )
 from experiments.vlabench.vlabench_utils import build_jobs, make_manifest, upstream_identity
 from experiments.vlabench.result_utils import is_complete, result_path, summarize_results, write_json_atomic
 from utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
-
-
-def _stop(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
 
 
 def _wait_ready(process, url, timeout):
@@ -97,9 +90,21 @@ def _run_locked(cfg, output, root, jobs, upstream):
         raise ValueError("video_mode must be none, all or failures")
     if ev.render_backend not in {"osmesa", "egl", "glfw"}:
         raise ValueError("render_backend must be osmesa, egl or glfw")
-    if any(float(ev[key]) <= 0 for key in ("startup_timeout_seconds", "episode_timeout_seconds", "request_timeout_seconds")):
-        raise ValueError("Timeouts must be positive")
+    timeout_keys = ("startup_timeout_seconds", "episode_timeout_seconds", "request_timeout_seconds")
+    timeouts = [float(ev[key]) for key in timeout_keys]
+    if any(not math.isfinite(value) or value <= 0 for value in timeouts):
+        raise ValueError("Timeouts must be finite and positive.")
     pending = [job for job in jobs if not is_complete(output, job, fingerprint)]
+    simulator_python = sys.executable if ev.sim_python is None else str(ev.sim_python)
+    if "/" in simulator_python:
+        simulator_python = str(Path(simulator_python).expanduser().absolute())
+    if pending:
+        environment = dict(os.environ, MUJOCO_GL=str(ev.render_backend),
+                           VLABENCH_ROOT=str(root / "VLABench"))
+        environment["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root), environment.get("PYTHONPATH"))))
+        run_eval_preflight(
+            [simulator_python, "-c", "from VLABench.envs import load_env"], env=environment,
+        )
     cpu_mode = str(ev.device) == "cpu"
     gpu_ids = [0] if cpu_mode else resolve_gpu_ids(num_gpus=int(multi.num_gpus), gpu_ids=multi.gpu_ids)
     slots, env_slots = build_pool_slots(
@@ -122,7 +127,7 @@ def _run_locked(cfg, output, root, jobs, upstream):
     simulator_lock = threading.Lock()
     stopping = threading.Event()
 
-    def run_one(slot, _index, job, url, _server):
+    def run_one(slot, _index, job, url, server):
         if stopping.is_set():
             raise RuntimeError("Evaluation interrupted")
         if is_complete(output, job, fingerprint):
@@ -131,7 +136,7 @@ def _run_locked(cfg, output, root, jobs, upstream):
         key = f"{job['track']}_{job['task_name']}_{job['episode_id']:04d}"
         job_file = output / "workers" / f"{key}.json"
         write_json_atomic(job_file, job)
-        command = [str(ev.sim_python), str(ROOT / "experiments/vlabench/eval_vlabench_worker.py"),
+        command = [simulator_python, str(ROOT / "experiments/vlabench/eval_vlabench_worker.py"),
                    "--root", str(root), "--job", str(job_file), "--result", str(destination),
                    "--server", url, "--fingerprint", fingerprint,
                    "--request-timeout", str(ev.request_timeout_seconds),
@@ -148,17 +153,25 @@ def _run_locked(cfg, output, root, jobs, upstream):
             with simulator_lock:
                 if stopping.is_set():
                     raise RuntimeError("Evaluation interrupted")
-                process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=log,
-                                           stderr=subprocess.STDOUT)
+                process = subprocess.Popen(
+                    command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
                 simulator_processes.add(process)
+            deadline = time.monotonic() + float(ev.episode_timeout_seconds)
             try:
-                code = process.wait(timeout=float(ev.episode_timeout_seconds))
-            except subprocess.TimeoutExpired:
-                _stop(process)
-                raise TimeoutError("Simulator episode timed out")
+                while (code := process.poll()) is None:
+                    if stopping.is_set() or server.poll() is not None:
+                        raise RuntimeError("VLABench evaluation or policy server stopped.")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Simulator episode timed out")
+                    stopping.wait(min(1, remaining))
             finally:
                 with simulator_lock:
-                    simulator_processes.discard(process)
+                    if process in simulator_processes:
+                        terminate_process_groups([process])
+                        simulator_processes.discard(process)
         if code or not is_complete(output, job, fingerprint):
             raise RuntimeError(f"Simulator did not complete (exit={code}); see {key}.log")
 
@@ -172,8 +185,8 @@ def _run_locked(cfg, output, root, jobs, upstream):
     def abort():
         stopping.set()
         with simulator_lock:
-            for process in list(simulator_processes):
-                _stop(process)
+            terminate_process_groups(simulator_processes)
+            simulator_processes.clear()
 
     try:
         for slot in slots:
@@ -191,7 +204,8 @@ def _run_locked(cfg, output, root, jobs, upstream):
                        PYTHONUNBUFFERED="1")
             process = subprocess.Popen([sys.executable, str(ROOT / "experiments/vlabench/policy.py"),
                                         "--config", str(config_path), "--port", str(port)],
-                                       cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+                                       cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
             processes.append(process)
             url = f"ws://127.0.0.1:{port}"
             urls.append(url)
@@ -200,16 +214,11 @@ def _run_locked(cfg, output, root, jobs, upstream):
         run_client_pool(pending, env_slots, dict(zip(urls, processes)),
                         run_one, abort, record_error)
     finally:
-        stopping.set()
-        with simulator_lock:
-            for process in list(simulator_processes):
-                _stop(process)
-        for process in processes:
-            _stop(process)
+        abort()
+        terminate_process_groups(processes)
         for handle in handles:
             handle.close()
-        summarize_results(output, jobs, fingerprint)
-    result = summarize_results(output, jobs, fingerprint)
+        result = summarize_results(output, jobs, fingerprint)
     if not result["overall"]["complete"]:
         raise RuntimeError(f"VLABench run incomplete; inspect {output / 'summary.json'}")
     return result

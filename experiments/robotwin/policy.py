@@ -169,8 +169,7 @@ class RoboTwinPolicy:
         chunk = self._denormalize_action(pred["action"])[0][:self.replan_steps]
         if chunk.ndim != 2 or chunk.shape[1] != 14 or not len(chunk) or not np.isfinite(chunk).all():
             raise ValueError("RoboTwin requires a nonempty chunk of finite 14-D joint actions.")
-        # The native launcher accepts arm joints first and maps grippers into qpos.
-        return chunk[:, [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 6, 13]]
+        return chunk
 
     def close(self):
         self.batcher.close()

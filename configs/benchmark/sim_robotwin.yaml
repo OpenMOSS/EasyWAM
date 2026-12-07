@@ -15,7 +15,11 @@ model:
   action_dit_pretrained_path: null
 
 EVALUATION:
-  robotwin_runtime: third_party/roboscope-runtime/robotwin
+  robotwin_root: third_party/RoboTwin
+  sim_python: null
+  scene_seed: 0
+  scene_manifest_file: experiments/robotwin/scene_manifest.json
+  scene_manifest_dir: ./evaluate_results/robotwin/scene_manifests
   task_name: null
   eval_num_episodes: 100
   output_dir: ./evaluate_results/robotwin/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
@@ -45,11 +49,12 @@ MULTIRUN:
   task_configs: [demo_clean, demo_randomized]
   num_gpus: 8
   gpu_ids: null
-  workers_per_gpu: 5
-  sim_envs_per_gpu: 80
-  inference_batch_size: 4
-  inference_batch_wait_ms: 3
-  prompt_cache_size: 20
+  workers_per_gpu: 1
+  sim_envs_per_gpu: 8
+  sim_cpu_threads: 1
+  inference_batch_size: 8
+  inference_batch_wait_ms: 5
+  prompt_cache_size: 10
 
 # Internal worker arguments populated by run_robotwin_manager.py.
 WORKER:

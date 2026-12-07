@@ -4,19 +4,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import pickle
 import subprocess
-import tarfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
-from omegaconf import DictConfig
+
+if TYPE_CHECKING:
+    from omegaconf import DictConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-PROTOCOL_ID = "robotwin2-native-step-lim-v3"
-RUNTIME_COMMIT = "0fe7d15a86ae19d9411a52520683039cfc81d9ff"
-SEED_SHA256 = "fcf53b772ab56fb689d041a2ab67b1ad28c42b219fc241e370b72e440aa073bc"
+PROTOCOL_ID = "robotwin-prepared-scenes-v1"
 
 PHASE_BY_TASK_CONFIG = {"demo_clean": "clean", "demo_randomized": "random"}
 
@@ -33,63 +31,119 @@ def select_task_phases(task_configs):
     return [(PHASE_BY_TASK_CONFIG[config], config) for config in task_configs]
 
 
-def load_runtime(install_dir, *, create_only=False):
-    manifest = json.loads((install_dir / "benchmark-manifest.json").read_text(encoding="utf-8"))
-    runtime = manifest["runtime"]
-    protocol = manifest["benchmark_protocols"]["robotwin"]
-    if protocol["protocol_id"] != PROTOCOL_ID or protocol["robotwin_runtime_commit"] != RUNTIME_COMMIT:
-        raise ValueError(f"RoboTwin requires a prepared {PROTOCOL_ID} runtime.")
-    root = install_dir / runtime["benchmark_root"]
-    if not create_only:
-        commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-        if commit != RUNTIME_COMMIT:
-            raise ValueError(f"Prepared RoboTwin runtime must be at {RUNTIME_COMMIT}, found {commit}.")
-        for file in ("benchmark_python", "launcher_path", "deploy_policy_path"):
-            if not (install_dir / runtime[file]).is_file():
-                raise FileNotFoundError(install_dir / runtime[file])
-    return root, runtime, protocol["tasks"]
-
-
-def build_episode_manifest(install_dir, output, selected, count, task_name, *, create_only=False):
-    from experiments.result_io import prepare_episodes
-
-    root, runtime, tasks = load_runtime(install_dir, create_only=create_only)
+def scene_specs(root, directory, selected, count, task_name, *, seed):
     if not 1 <= count <= 100:
         raise ValueError("RoboTwin requires between 1 and 100 episodes per selected task.")
+    native = root / "scripts/eval_policy_xpolicylab.py"
+    if not native.is_file():
+        raise FileNotFoundError(native)
+    config_dir = root / "env_cfg/task_config"
+    horizons = yaml.safe_load((config_dir / "_eval_step_limit.yml").read_text(encoding="utf-8"))
+    tasks = list(horizons)
     if task_name is not None:
-        if task_name not in tasks:
+        if task_name not in horizons:
             raise ValueError(f"Unknown RoboTwin task {task_name}.")
         tasks = [task_name]
-    horizons = yaml.safe_load((root / "task_config/_eval_step_limit.yml").read_text(encoding="utf-8"))
-    archive_path = install_dir / runtime["seed_cache_archive_path"]
-    if hashlib.sha256(archive_path.read_bytes()).hexdigest() != SEED_SHA256:
-        raise ValueError(f"RoboTwin v3 seed archive checksum mismatch: {archive_path}")
+    first_seed = 100000 * (1 + seed)
+    if seed < 0 or first_seed + 10_000 * count > 2**32:
+        raise ValueError("EVALUATION.scene_seed is outside RoboTwin's seed range.")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    shared_files = (
+        native, config_dir / "_eval_step_limit.yml", config_dir / "_camera_config.yml",
+        config_dir / "_embodiment_config.yml", root / "envs/_base_task.py",
+        root / "envs/robot/robot.py", root / "envs/robot/planner.py",
+        root / "description/utils/generate_episode_instructions.py",
+    )
+    specs = []
+    for phase, suite in selected:
+        for task in tasks:
+            files = (*shared_files, config_dir / f"{suite}.yml", root / f"envs/{task}.py")
+            digest = hashlib.sha256(b"".join(hashlib.sha256(path.read_bytes()).digest()
+                                             for path in files)).hexdigest()
+            identity = {
+                "episode_protocol": PROTOCOL_ID, "robotwin_revision": revision,
+                "source_digest": digest, "task_name": task, "task_config": suite,
+                "phase": phase, "seed": seed, "max_steps": int(horizons[task]),
+            }
+            specs.append({
+                "path": str(directory / str(seed) / suite / f"{task}.json"),
+                "identity": identity, "count": count, "first_seed": first_seed,
+            })
+    return tasks, specs
+
+
+def read_scene_manifest(spec):
+    path = Path(spec["path"])
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except ValueError as error:
+        raise ValueError(f"Invalid RoboTwin scene manifest {path}.") from error
+    if not isinstance(manifest, dict) or manifest.get("identity") != spec["identity"]:
+        raise ValueError(f"RoboTwin scene manifest does not match the runtime: {path}. "
+                         "Choose a new EVALUATION.scene_manifest_dir and prepare it.")
+    return validate_scene_records(manifest.get("scenes"), path, first_seed=spec["first_seed"])
+
+
+def validate_scene_records(scenes, source, *, first_seed=0):
+    previous_seed = first_seed - 1
+    if not isinstance(scenes, list) or len(scenes) > 100:
+        raise ValueError(f"Invalid RoboTwin scene records in {source}.")
+    for scene in scenes:
+        if (not isinstance(scene, dict) or set(scene) != {"scene_seed", "instruction"}
+                or type(scene["scene_seed"]) is not int
+                or not previous_seed < scene["scene_seed"] < 2**32
+                or not isinstance(scene["instruction"], str) or not scene["instruction"].strip()):
+            raise ValueError(f"Invalid RoboTwin scene record in {source}: {scene!r}.")
+        previous_seed = scene["scene_seed"]
+    return scenes
+
+
+def export_scene_manifest(specs, destination):
+    from experiments.result_io import write_json_atomic
+
+    suites = {}
+    for spec in specs:
+        scenes = read_scene_manifest(spec)
+        count = spec["count"]
+        if len(scenes) < count:
+            raise RuntimeError(f"RoboTwin scene manifest {spec['path']} has {len(scenes)}/{count} scenes.")
+        suite, task = spec["identity"]["task_config"], spec["identity"]["task_name"]
+        suites.setdefault(suite, {})[task] = scenes[:count]
+    write_json_atomic(destination, suites, newline=True, ensure_ascii=False)
+
+
+def load_scene_jobs(specs, manifest_file=None):
+    from experiments.result_io import episode_jobs
+
+    if manifest_file is not None:
+        bundled = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(bundled, dict):
+            raise ValueError(f"Invalid RoboTwin scene manifest {manifest_file}.")
 
     jobs = []
-    with tarfile.open(archive_path, "r:gz") as archive:
-        for phase, suite in selected:
-            for task in tasks:
-                relative = Path("seed-cache") / suite / f"{task}.pkl"
-                with archive.extractfile(relative.as_posix()) as handle:
-                    data = handle.read()
-                cache = output / relative
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                if cache.exists() and cache.read_bytes() != data:
-                    raise ValueError(f"RoboTwin cached inputs differ: {cache}")
-                if not cache.exists():
-                    temporary = cache.with_suffix(".tmp")
-                    temporary.write_bytes(data)
-                    temporary.replace(cache)
-                entries = pickle.loads(data)
-                if len(entries) != 100:
-                    raise ValueError(f"RoboTwin v3 requires 100 cached inputs for {suite}/{task}.")
-                for index, entry in enumerate(entries[:count]):
-                    jobs.append({
-                        "task_name": task, "phase": phase, "task_config": suite,
-                        "episode_id": index, "seed": int(entry["seed"]),
-                        "episode_protocol": PROTOCOL_ID, "max_steps": int(horizons[task]),
-                    })
-    return tasks, prepare_episodes(output, jobs)
+    for spec in specs:
+        identity = spec["identity"]
+        suite, task = identity["task_config"], identity["task_name"]
+        count = spec["count"]
+        if manifest_file is None:
+            source = spec["path"]
+            scenes = read_scene_manifest(spec)
+        else:
+            source = f"{manifest_file} ({suite}/{task})"
+            task_records = bundled.get(suite, {})
+            if not isinstance(task_records, dict):
+                raise ValueError(f"Invalid RoboTwin suite in {source}.")
+            scenes = validate_scene_records(task_records.get(task, []), source)
+        if len(scenes) < count:
+            message = f"RoboTwin scene manifest {source} has {len(scenes)}/{count} scenes."
+            if manifest_file is None:
+                message += " Run with MULTIRUN.create_only=true and the same scene and task options."
+            raise ValueError(message)
+        base_jobs = episode_jobs(identity, count, identity["max_steps"], PROTOCOL_ID)
+        jobs.extend({**job, **scene} for job, scene in zip(base_jobs, scenes))
+    return jobs
 
 
 def _resolve_path(path_str: str, *, base: Path = PROJECT_ROOT) -> Path:

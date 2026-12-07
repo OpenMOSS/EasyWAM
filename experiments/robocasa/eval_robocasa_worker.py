@@ -34,7 +34,7 @@ from data.lerobot.utils.normalizer import load_dataset_stats_from_json  # noqa: 
 from experiments.robocasa.simulator import CAMERA_KEYS, STATE_KEYS, RoboCasaEnvProcess  # noqa: E402
 from experiments.local_policy import RemotePolicy, connect_policy, serve_local_policy
 from experiments.rollout_pool import RolloutDispatcher
-from experiments.result_io import write_episode
+from experiments.result_io import read_episode, write_episode
 from experiments.robocasa.robocasa_utils import ACTION_STEPS, CONSTRUCTOR_SEED, NATIVE_ENVS
 from model.helpers.inference import (  # noqa: E402
     configure_inference_compile_from_config,
@@ -271,7 +271,8 @@ def evaluate_task_groups(cfg, runtime, *, groups, endpoint, output_dir):
         for slot in range(NATIVE_ENVS):
             env = RoboCasaEnvProcess(
                 task["task_name"], task["split"], CONSTRUCTOR_SEED + slot,
-                simulator_python=Path(cfg.EVALUATION.robocasa_runtime).expanduser().resolve() / "env/bin/python",
+                simulator_python=Path(cfg.EVALUATION.sim_python or sys.executable).expanduser().absolute(),
+                source_root=Path(cfg.EVALUATION.robocasa_root).expanduser().resolve(),
             )
             stack.callback(env.close)
             envs.append(env)
@@ -283,6 +284,8 @@ def evaluate_task_groups(cfg, runtime, *, groups, endpoint, output_dir):
             slots, group_success = run_episode_group(envs, runtimes, cfg, task["max_steps"], pool)
             elapsed = time.perf_counter() - started
             for job, slot in zip(jobs, slots):
+                if read_episode(output_dir, job) is not None:
+                    continue
                 video_mode = _video_mode(cfg)
                 if video_mode == "all" or (video_mode == "failures" and not slot.success):
                     suffix = "success" if slot.success else "failure"
