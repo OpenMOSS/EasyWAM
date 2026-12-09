@@ -131,9 +131,6 @@ class EasyWAMMoT(torch.nn.Module):
             shift=action_infer_shift,
         )
 
-        self.train_scheduler = self.train_video_scheduler
-        self.infer_scheduler = self.infer_video_scheduler
-
         self.device = torch.device(device)
         self.torch_dtype = torch_dtype
         self.loss_lambda_video = float(loss_lambda_video)
@@ -245,8 +242,6 @@ class EasyWAMMoT(torch.nn.Module):
                 infer_shift=video_infer_shift,
             )
         )
-        model.train_scheduler = model.train_video_scheduler
-        model.infer_scheduler = model.infer_video_scheduler
         model.model_paths = {
             "video_dit": components.dit_path,
             "vae": components.vae_path,
@@ -376,10 +371,6 @@ class EasyWAMMoT(torch.nn.Module):
         if endpoint.enabled(self):
             return endpoint.decode_latents(self, latents)
         return decode_video_batch(self.vae, latents, self.device)
-
-    @staticmethod
-    def _scheduler_timestep_to_unit(timestep: torch.Tensor, scheduler) -> torch.Tensor:
-        return timestep / float(scheduler.num_train_timesteps)
 
     def build_inputs(self, sample):
         video = sample["video"]
@@ -848,7 +839,6 @@ class EasyWAMMoT(torch.nn.Module):
         context: torch.Tensor,
         context_mask: torch.Tensor,
         fuse_vae_embedding_in_latents: bool,
-        gt_action: Optional[torch.Tensor] = None,
         video_context: Optional[torch.Tensor] = None,
         action_context: Optional[torch.Tensor] = None,
         video_cross_kv_cache: Optional[
@@ -920,71 +910,6 @@ class EasyWAMMoT(torch.nn.Module):
         return pred_video, pred_action
 
     @torch.no_grad()
-    def _predict_action_noise(
-        self,
-        first_frame_latents: torch.Tensor,
-        latents_action: torch.Tensor,
-        timestep_action: torch.Tensor,
-        context: torch.Tensor,
-        context_mask: torch.Tensor,
-        fuse_vae_embedding_in_latents: bool,
-        state: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        timestep_video = torch.zeros_like(
-            timestep_action, dtype=first_frame_latents.dtype, device=self.device
-        )
-        video_pre = self.video_expert.pre_dit(
-            prepare_rotary_factors=False,
-            x=first_frame_latents,
-            timestep=timestep_video,
-            context=context,
-            context_mask=context_mask,
-            fuse_vae_embedding_in_latents=fuse_vae_embedding_in_latents,
-        )
-        action_pre = self.action_expert.pre_dit(
-            prepare_rotary_factors=False,
-            action_tokens=latents_action,
-            timestep=timestep_action,
-            context=context,
-            context_mask=context_mask,
-        )
-        action_pre = self._append_state_to_action_sequence(action_pre, state)
-
-        attention_mask = self._build_mot_attention_mask(
-            video_seq_len=video_pre["tokens"].shape[1],
-            action_seq_len=action_pre["tokens"].shape[1],
-            video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
-            device=video_pre["tokens"].device,
-        )
-        tokens_out = self.mot(
-            embeds_all={
-                "video": video_pre["tokens"],
-                "action": action_pre["tokens"],
-            },
-            attention_mask=attention_mask,
-            freqs_all={
-                "video": video_pre["freqs"],
-                "action": action_pre["freqs"],
-            },
-            context_all={
-                "video": {
-                    "context": video_pre["context"],
-                    "mask": video_pre["context_mask"],
-                },
-                "action": {
-                    "context": action_pre["context"],
-                    "mask": action_pre["context_mask"],
-                },
-            },
-            t_mod_all={
-                "video": video_pre["t_mod"],
-                "action": action_pre["t_mod"],
-            },
-        )
-        pred_action = self.action_expert.post_dit(tokens_out["action"], action_pre)
-        return pred_action
-
-    @torch.no_grad()
     def _predict_action_noise_with_cache(
         self,
         latents_action: torch.Tensor,
@@ -1048,17 +973,13 @@ class EasyWAMMoT(torch.nn.Module):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
         rand_device: str = "cpu",
-        test_action_with_infer_action: bool = False,
         decode_video: bool = True,
     ) -> JointBatchResult:
         if endpoint.enabled(self):
@@ -1069,10 +990,6 @@ class EasyWAMMoT(torch.nn.Module):
             )
         validate_batch_inputs(input_image, prompt, context, context_mask)
         self.eval()
-        if test_action_with_infer_action:
-            raise ValueError(
-                "Batch inference does not support `test_action_with_infer_action`."
-            )
 
         batch_size, _, height, width = input_image.shape
         checked_h, checked_w, checked_t = self._check_resize_height_width(
@@ -1086,16 +1003,6 @@ class EasyWAMMoT(torch.nn.Module):
             raise ValueError(
                 f"`num_video_frames` must satisfy T % 4 == 1, got {num_video_frames}"
             )
-        if action is not None:
-            if (
-                action.ndim != 3
-                or action.shape[0] != batch_size
-                or action.shape[1] != action_horizon
-            ):
-                raise ValueError(
-                    f"`action` must have shape [B,T,D], got {tuple(action.shape)} with B={batch_size} and T={action_horizon}"
-                )
-            action = action.to(device=self.device, dtype=self.torch_dtype)
         if proprio is not None:
             if self.state_dim is None:
                 raise ValueError(
@@ -1185,7 +1092,7 @@ class EasyWAMMoT(torch.nn.Module):
                 dtype=latents_action.dtype, device=self.device
             )
 
-            pred_video_posi, pred_action_posi = self._predict_joint_noise(
+            pred_video, pred_action = self._predict_joint_noise(
                 latents_video=latents_video,
                 latents_action=latents_action,
                 timestep_video=timestep_video,
@@ -1193,15 +1100,12 @@ class EasyWAMMoT(torch.nn.Module):
                 context=context,
                 context_mask=context_mask,
                 fuse_vae_embedding_in_latents=fuse_flag,
-                gt_action=action,
                 video_context=video_context,
                 action_context=action_context,
                 video_cross_kv_cache=video_cross_kv_cache,
                 action_cross_kv_cache=action_cross_kv_cache,
                 state=proprio,
             )
-            pred_video = pred_video_posi
-            pred_action = pred_action_posi
 
             latents_video = self.infer_video_scheduler.step(
                 pred_video, step_delta_video, latents_video
@@ -1225,40 +1129,31 @@ class EasyWAMMoT(torch.nn.Module):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
         rand_device: str = "cpu",
-        test_action_with_infer_action: bool = False,
         decode_video: bool = True,
     ) -> JointInferenceResult:
         input_image = batch_single_tensor(input_image, 3, "input_image")
         proprio = batch_single_state(proprio, history=False)
         context = batch_single_tensor(context, 2, "context")
         context_mask = batch_single_tensor(context_mask, 1, "context_mask")
-        action = batch_single_tensor(action, 2, "action")
         result = self.infer_joint_batch(
             prompt=[prompt] if prompt is not None else None,
             input_image=input_image,
             num_video_frames=num_video_frames,
             action_horizon=action_horizon,
-            action=action,
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,
             rand_device=rand_device,
-            test_action_with_infer_action=False,
             decode_video=decode_video,
         )
         result["action"] = result["action"][0]
@@ -1275,8 +1170,6 @@ class EasyWAMMoT(torch.nn.Module):
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
@@ -1302,13 +1195,10 @@ class EasyWAMMoT(torch.nn.Module):
                 proprio=proprio,
                 context=context,
                 context_mask=context_mask,
-                negative_prompt=negative_prompt,
-                text_cfg_scale=text_cfg_scale,
                 num_inference_steps=num_inference_steps,
                 sigma_shift=sigma_shift,
                 seed=seed,
                 rand_device=rand_device,
-                test_action_with_infer_action=False,
                 decode_video=False,
             )
             return {"action": joint_out["action"]}
@@ -1429,7 +1319,7 @@ class EasyWAMMoT(torch.nn.Module):
                 dtype=latents_action.dtype, device=self.device
             )
 
-            pred_action_posi = self._predict_action_noise_with_cache(
+            pred_action = self._predict_action_noise_with_cache(
                 latents_action=latents_action,
                 timestep_action=timestep_action,
                 context=context,
@@ -1441,7 +1331,6 @@ class EasyWAMMoT(torch.nn.Module):
                 action_cross_kv_cache=action_cross_kv_cache,
                 state=proprio,
             )
-            pred_action = pred_action_posi
 
             latents_action = self.infer_action_scheduler.step(
                 pred_action, step_delta_action, latents_action
@@ -1460,8 +1349,6 @@ class EasyWAMMoT(torch.nn.Module):
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
@@ -1479,8 +1366,6 @@ class EasyWAMMoT(torch.nn.Module):
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,
@@ -1495,14 +1380,10 @@ class EasyWAMMoT(torch.nn.Module):
         prompt: Optional[str],
         input_image: torch.Tensor,
         num_frames: int,
-        action: Optional[torch.Tensor] = None,
         action_horizon: Optional[int] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 5.0,
-        action_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
@@ -1513,12 +1394,9 @@ class EasyWAMMoT(torch.nn.Module):
             input_image=input_image,
             num_video_frames=num_frames,
             action_horizon=action_horizon,
-            action=action,
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,

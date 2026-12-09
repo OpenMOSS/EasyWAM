@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
 import json
-import logging
 import os
 import sys
 import time
@@ -17,9 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from accelerate import PartialState
 import hydra
-from hydra.utils import instantiate
 from omegaconf import DictConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -30,16 +26,19 @@ for path in (PROJECT_ROOT, SRC_ROOT):
 
 from easywam.data.lerobot.processors.wam_processor import WAMProcessor  # noqa: E402
 from easywam.data.lerobot.prompts import DEFAULT_PROMPT  # noqa: E402
-from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json  # noqa: E402
+from experiments.policy_utils import (  # noqa: E402
+    denormalize_action,
+    load_eval_model,
+    load_eval_processor,
+    normalize_state,
+    num_video_frames,
+    resolve_action_horizon,
+)
 from experiments.robocasa.simulator import CAMERA_KEYS, STATE_KEYS, RoboCasaEnvProcess  # noqa: E402
 from experiments.local_policy import RemotePolicy, connect_policy, serve_local_policy
 from experiments.rollout_pool import RolloutDispatcher
 from experiments.result_io import read_episode, write_episode
 from experiments.robocasa.robocasa_utils import ACTION_STEPS, CONSTRUCTOR_SEED, NATIVE_ENVS
-from easywam.model.helpers.inference import (  # noqa: E402
-    configure_inference_compile_from_config,
-    configure_model_execution,
-)
 
 from easywam.utils.config_resolvers import register_default_resolvers
 
@@ -91,57 +90,6 @@ def robocasa_action_dict(action: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-def _normalize_mixed_precision(value: str) -> str:
-    key = str(value).strip().lower()
-    if key not in {"no", "fp16", "bf16"}:
-        raise ValueError(f"Unsupported mixed_precision: {value}.")
-    return key
-
-
-def _model_dtype(value: str) -> torch.dtype:
-    return {"no": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[
-        _normalize_mixed_precision(value)
-    ]
-
-
-def _resolve_dataset_stats_path(cfg: DictConfig) -> Path:
-    candidates: list[Path] = []
-    explicit = cfg.EVALUATION.get("dataset_stats_path")
-    if explicit:
-        candidates.append(Path(os.path.expandvars(os.path.expanduser(str(explicit)))))
-    ckpt = Path(os.path.expandvars(os.path.expanduser(str(cfg.ckpt))))
-    candidates.extend(parent / "dataset_stats.json" for parent in list(ckpt.parents)[:4])
-    for candidate in candidates:
-        if candidate.resolve().is_file():
-            return candidate.resolve()
-    raise FileNotFoundError(
-        "Could not locate dataset_stats.json beside the checkpoint. Pass "
-        "EVALUATION.dataset_stats_path=/path/to/dataset_stats.json."
-    )
-
-
-def _normalize_state(state: np.ndarray, processor: WAMProcessor) -> torch.Tensor:
-    state_meta = processor.shape_meta["state"]
-    if len(state_meta) != 1:
-        raise ValueError("RoboCasa evaluation expects one merged state field.")
-    key = state_meta[0]["key"]
-    batch = {"state": {key: torch.as_tensor(state).float().unsqueeze(0)}}
-    batch = processor.action_state_transform(batch)
-    batch = processor.normalizer.forward(batch)
-    return batch["state"][key]
-
-
-def _denormalize_action(action: torch.Tensor, processor: WAMProcessor) -> np.ndarray:
-    if action.ndim != 2:
-        raise ValueError(f"Expected action [T,D], got {tuple(action.shape)}.")
-    action_meta = processor.shape_meta["action"]
-    if len(action_meta) != 1:
-        raise ValueError("RoboCasa evaluation expects one merged action field.")
-    key = action_meta[0]["key"]
-    normalizer = processor.normalizer.normalizers["action"][key]
-    return normalizer.backward(action.unsqueeze(0).float().cpu()).numpy()
-
-
 def observation_to_model_input(
     observation: dict[str, Any], runtime: RoboCasaEvalRuntime
 ) -> tuple[np.ndarray, torch.Tensor]:
@@ -151,7 +99,7 @@ def observation_to_model_input(
             f"Concatenated image is {rgb.shape[:2]}, but config expects "
             f"{(runtime.input_h, runtime.input_w)}."
         )
-    proprio = _normalize_state(extract_robocasa_state(observation), runtime.processor)
+    proprio = normalize_state(extract_robocasa_state(observation), runtime.processor)
     return rgb, proprio
 
 
@@ -167,8 +115,6 @@ def _predict_action_chunk(
     kwargs = {
         "input_rgb": rgb,
         "action_horizon": runtime.action_horizon,
-        "negative_prompt": str(cfg.EVALUATION.get("negative_prompt", "")),
-        "text_cfg_scale": float(cfg.EVALUATION.get("text_cfg_scale", 1.0)),
         "num_inference_steps": int(
             cfg.eval_num_inference_steps if configured_steps is None else configured_steps
         ),
@@ -182,15 +128,11 @@ def _predict_action_chunk(
         "rand_device": str(cfg.EVALUATION.get("rand_device", "cpu")),
     }
     if getattr(runtime.model, "_eval_supports_num_video_frames", False):
-        kwargs["num_video_frames"] = (
-            (int(cfg.data.train.num_frames) - 1)
-            // int(cfg.data.train.action_video_freq_ratio)
-            + 1
-        )
+        kwargs["num_video_frames"] = num_video_frames(cfg)
 
     prediction = runtime.model.submit("action", prompt=prompt, **kwargs)
 
-    action = _denormalize_action(prediction["action"], runtime.processor)[0]
+    action = denormalize_action(prediction["action"], runtime.processor)[0]
     if action.shape[-1] != 12:
         raise ValueError(f"Model returned action dimension {action.shape[-1]}, expected 12.")
     return action
@@ -242,15 +184,18 @@ def run_episode_group(envs, runtimes, cfg, horizon, pool):
         return actions
 
     group_success = False
+    gate_enabled = bool(cfg.EVALUATION.get("chunk_camera_rendering", True)) and video_mode == "none"
     while not all(slot.done for slot in slots):
-        # Native inference includes even finished slots. Each slot has its own policy connection.
-        predictions = list(pool.map(predict, slots, runtimes))
+        active = [(slot, env, runtime) for slot, env, runtime in zip(slots, envs, runtimes) if not slot.done]
+        predictions = list(pool.map(predict, (item[0] for item in active), (item[2] for item in active)))
         pending = []
-        for slot, env, chunk in zip(slots, envs, predictions):
-            if not slot.done:
-                actions = [robocasa_action_dict(action) for action in chunk[:min(ACTION_STEPS, horizon - slot.steps)]]
-                future = pool.submit(env.step_group, actions, slot.steps, save_video=video_mode != "none")
-                pending.append((slot, future))
+        for (slot, env, _runtime), chunk in zip(active, predictions):
+            actions = [robocasa_action_dict(action) for action in chunk[:min(ACTION_STEPS, horizon - slot.steps)]]
+            future = pool.submit(
+                env.step_group, actions, slot.steps,
+                save_video=video_mode != "none", gate_enabled=gate_enabled,
+            )
+            pending.append((slot, future))
         for slot, future in pending:
             slot.observation, native_done, successes, frames = future.result()
             slot.frames.extend(frames)
@@ -308,44 +253,9 @@ def build_eval_runtime(cfg: DictConfig, *, load_model: bool = True) -> RoboCasaE
         raise ValueError("cfg.ckpt must not be None.")
     _video_mode(cfg)
 
-    model = None
-    if load_model:
-        PartialState().config = cfg
-        model_device = str(
-            cfg.EVALUATION.get("device")
-            or ("cuda" if torch.cuda.is_available() else "cpu")
-        )
-        model = instantiate(
-            cfg.model,
-            model_dtype=_model_dtype(cfg.get("mixed_precision", "bf16")),
-            device=model_device,
-        )
-        model = configure_model_execution(
-            model,
-            vae_micro_batch_size=cfg.get("vae_micro_batch_size", 1),
-            inference_cross_kv_reuse=cfg.get("inference_cross_kv_reuse", True),
-        )
-        model.load_checkpoint(str(cfg.ckpt), merge_lora=True)
-        model = model.to(model_device).eval()
-        model = configure_inference_compile_from_config(model, cfg.EVALUATION)
-        model._eval_supports_num_video_frames = (
-            "num_video_frames" in inspect.signature(model.infer_action_batch).parameters
-        )
-
-    dataset_stats_path = _resolve_dataset_stats_path(cfg)
-    dataset_stats = load_dataset_stats_from_json(str(dataset_stats_path))
-    processor: WAMProcessor = instantiate(cfg.data.train.processor).eval()
-    processor.set_normalizer_from_stats(dataset_stats)
-    logging.info("Using dataset stats: %s", dataset_stats_path)
-
-    configured_horizon = cfg.EVALUATION.get("action_horizon")
-    action_horizon = (
-        int(cfg.data.train.num_frames) - 1
-        if configured_horizon is None
-        else int(configured_horizon)
-    )
-    if action_horizon <= 0:
-        raise ValueError(f"EVALUATION.action_horizon must be positive, got {action_horizon}.")
+    model = load_eval_model(cfg) if load_model else None
+    processor, _ = load_eval_processor(cfg)
+    action_horizon = resolve_action_horizon(cfg)
     video_size = cfg.data.train.video_size
     if len(video_size) != 2:
         raise ValueError(f"data.train.video_size must be [H,W], got {video_size}.")
@@ -359,7 +269,7 @@ def build_eval_runtime(cfg: DictConfig, *, load_model: bool = True) -> RoboCasaE
 
 
 @hydra.main(
-    version_base="1.3",
+    version_base=None,
     config_path="../../configs",
     config_name="benchmark/sim_robocasa.yaml",
 )

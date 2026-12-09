@@ -81,8 +81,6 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         import torch
 
-        from experiments.image_utils import rgb_to_tensor
-
         send(self.wfile, self.server.supports_frames)
         while True:
             try:
@@ -90,7 +88,7 @@ class _Handler(socketserver.StreamRequestHandler):
             except EOFError:
                 return
             try:
-                kwargs["input_image"] = rgb_to_tensor(kwargs.pop("input_rgb"))
+                kwargs["input_image"] = kwargs.pop("input_rgb")
                 if kwargs["proprio"] is not None:
                     kwargs["proprio"] = torch.from_numpy(kwargs["proprio"])
                 value = self.server.batcher.submit(operation, **kwargs)
@@ -103,6 +101,7 @@ class _Handler(socketserver.StreamRequestHandler):
 
 class _Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    request_queue_size = 128
 
 
 def _exit_on_terminate(_signum, _frame):
@@ -154,3 +153,47 @@ def connect_policy(endpoint):
         conn.settimeout(None)
         with conn.makefile("rwb") as stream:
             yield RemotePolicy(stream)
+
+
+class PolicyConnectionPool:
+    """Reuse persistent Unix socket connections to local policy replicas."""
+
+    def __init__(self) -> None:
+        self._connections: dict[str, tuple[socket.socket, object, RemotePolicy]] = {}
+
+    def get(self, endpoint: str) -> RemotePolicy:
+        cached = self._connections.get(endpoint)
+        if cached is not None:
+            return cached[2]
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(5)
+            conn.connect(endpoint)
+            conn.settimeout(None)
+            stream = conn.makefile("rwb")
+            policy = RemotePolicy(stream)
+        except BaseException:
+            conn.close()
+            raise
+        self._connections[endpoint] = (conn, stream, policy)
+        return policy
+
+    def drop(self, endpoint: str) -> None:
+        entry = self._connections.pop(endpoint, None)
+        if entry is None:
+            return
+        conn, stream, _ = entry
+        try:
+            stream.close()
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        for endpoint in list(self._connections):
+            self.drop(endpoint)
+
+    def __enter__(self) -> PolicyConnectionPool:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

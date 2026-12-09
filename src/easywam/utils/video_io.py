@@ -1,11 +1,9 @@
-import os
+from pathlib import Path
 from typing import Iterable
 
 import imageio
 import numpy as np
 from PIL import Image
-
-from .fs import ensure_dir
 
 
 def _to_even_frame(frame: np.ndarray) -> np.ndarray:
@@ -18,7 +16,7 @@ def _to_even_frame(frame: np.ndarray) -> np.ndarray:
 
 
 def save_mp4(frames: Iterable[Image.Image], path: str, fps: int = 8):
-    ensure_dir(os.path.dirname(path) or ".")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     writer = imageio.get_writer(
         path,
         fps=max(fps, 1),

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 
-from experiments.result_io import NumpyEncoder, write_json_atomic as _write_json
+from experiments.result_io import write_json_atomic as _write_json
 from experiments.libero_plus.libero_plus_utils import (  # noqa: E402
     TaskSpec,
     read_task_jsonl,
@@ -19,10 +19,6 @@ from experiments.libero_plus.libero_plus_utils import (  # noqa: E402
 
 def result_path(output_dir: Path, task: TaskSpec) -> Path:
     return output_dir / "results" / task.suite / f"task_{task.task_id:04d}.json"
-
-
-def error_path(output_dir: Path, task: TaskSpec) -> Path:
-    return output_dir / "errors" / task.suite / f"task_{task.task_id:04d}.json"
 
 
 def is_valid_result(path: Path, task: TaskSpec) -> bool:
@@ -45,10 +41,6 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.load(f)
 
 
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    _write_json(path, payload, indent=4, cls=NumpyEncoder)
-
-
 def _difficulty_label(value: int | None) -> str:
     return "unclassified" if value is None else str(value)
 
@@ -57,7 +49,6 @@ def _aggregate(
     group_type: str,
     tasks: Iterable[TaskSpec],
     results: dict[tuple[str, int], dict[str, Any]],
-    errors: set[tuple[str, int]],
     key_fn: Callable[[TaskSpec], tuple[str, ...]],
 ) -> list[dict[str, Any]]:
     grouped: dict[tuple[str, ...], list[TaskSpec]] = defaultdict(list)
@@ -75,9 +66,6 @@ def _aggregate(
         completed = len(completed_results)
         successes = sum(int(result["successes"]) for result in completed_results)
         total_episodes = sum(int(result["total_episodes"]) for result in completed_results)
-        infrastructure_errors = sum(
-            (task.suite, task.task_id) in errors for task in selected
-        )
         row: dict[str, Any] = {
             "group_type": group_type,
             "group": " / ".join(group_key),
@@ -87,7 +75,6 @@ def _aggregate(
             "selected_tasks": len(selected),
             "completed_tasks": completed,
             "missing_tasks": len(selected) - completed,
-            "infrastructure_errors": infrastructure_errors,
             "coverage_percent": completed / len(selected) * 100.0,
             "successes": successes,
             "total_episodes": total_episodes,
@@ -118,21 +105,16 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
 
     tasks = read_task_jsonl(task_manifest_path)
     results: dict[tuple[str, int], dict[str, Any]] = {}
-    errors: set[tuple[str, int]] = set()
     task_rows: list[dict[str, Any]] = []
 
     for task in tasks:
         key = (task.suite, task.task_id)
         task_result_path = result_path(output_dir, task)
-        task_error_path = error_path(output_dir, task)
         result = None
         if is_valid_result(task_result_path, task):
             result = _read_json(task_result_path)
             results[key] = result
             status = "completed"
-        elif task_error_path.is_file():
-            errors.add(key)
-            status = "infrastructure_error"
         else:
             status = "missing"
 
@@ -150,22 +132,20 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
                 ),
                 "duration_seconds": "" if result is None else float(result.get("duration", 0.0)),
                 "result_path": "" if result is None else str(task_result_path),
-                "error_path": str(task_error_path) if key in errors else "",
             }
         )
 
     summary_rows: list[dict[str, Any]] = []
-    summary_rows.extend(_aggregate("overall", tasks, results, errors, lambda _: ("overall",)))
-    summary_rows.extend(_aggregate("suite", tasks, results, errors, lambda task: (task.suite,)))
+    summary_rows.extend(_aggregate("overall", tasks, results, lambda _: ("overall",)))
+    summary_rows.extend(_aggregate("suite", tasks, results, lambda task: (task.suite,)))
     summary_rows.extend(
-        _aggregate("category", tasks, results, errors, lambda task: (task.category,))
+        _aggregate("category", tasks, results, lambda task: (task.category,))
     )
     summary_rows.extend(
         _aggregate(
             "difficulty",
             tasks,
             results,
-            errors,
             lambda task: (_difficulty_label(task.difficulty_level),),
         )
     )
@@ -174,7 +154,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
             "category_difficulty",
             tasks,
             results,
-            errors,
             lambda task: (task.category, _difficulty_label(task.difficulty_level)),
         )
     )
@@ -184,7 +163,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "selected_tasks": len(tasks),
         "completed_tasks": len(results),
         "missing_tasks": len(tasks) - len(results),
-        "infrastructure_errors": len(errors),
         "groups": summary_rows,
     }
     _write_json(output_dir / "summary.json", summary_payload, sort_keys=True)
@@ -198,7 +176,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "selected_tasks",
         "completed_tasks",
         "missing_tasks",
-        "infrastructure_errors",
         "coverage_percent",
         "successes",
         "total_episodes",
@@ -226,7 +203,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         f"({overall['coverage_percent']:.2f}%)"
     )
     print(f"Success rate over completed episodes: {rate_text}")
-    print(f"Infrastructure errors: {overall['infrastructure_errors']}")
     print(f"Summary JSON: {output_dir / 'summary.json'}")
     print(f"Summary CSV: {output_dir / 'summary.csv'}")
     print(f"Task results CSV: {output_dir / 'task_results.csv'}")

@@ -11,8 +11,6 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from experiments.result_io import NumpyEncoder, write_json_atomic as _write_json
-
 
 def valid_result_path(
     output_dir: Path,
@@ -42,10 +40,6 @@ def valid_result_path(
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             continue
     return None
-
-
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    _write_json(path, payload, indent=4, cls=NumpyEncoder)
 
 
 def format_time(seconds):

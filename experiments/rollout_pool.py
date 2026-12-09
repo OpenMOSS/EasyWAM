@@ -124,33 +124,85 @@ def build_pool_slots(
 
 
 class WorkQueue:
-    """Keep leases and retry counts across worker exits within one evaluation."""
+    """Keep leases, task-group affinity and retries within one evaluation."""
 
-    def __init__(self, path: Path, count: int | None = None):
+    def __init__(
+        self,
+        path: Path,
+        count: int | None = None,
+        *,
+        groups: Sequence[str | None] | None = None,
+    ):
         self.path = path
         if count is not None:
+            if groups is not None and len(groups) != count:
+                raise ValueError("WorkQueue groups length must match count.")
             with closing(self.connect()) as db, db:
-                db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, pid INTEGER, "
-                           "policy TEXT, previous_policy TEXT, attempts INTEGER DEFAULT 0, "
-                           "done INTEGER DEFAULT 0)")
-                db.executemany("INSERT INTO jobs(id) VALUES (?)", ((i,) for i in range(count)))
+                db.execute(
+                    "CREATE TABLE jobs (id INTEGER PRIMARY KEY, group_key TEXT, pid INTEGER, "
+                    "policy TEXT, previous_policy TEXT, attempts INTEGER DEFAULT 0, done INTEGER DEFAULT 0)"
+                )
+                rows = (
+                    ((i, None if groups is None else groups[i]) for i in range(count))
+                )
+                db.executemany("INSERT INTO jobs(id, group_key) VALUES (?, ?)", rows)
                 db.execute("CREATE TABLE simulators (pid INTEGER PRIMARY KEY, host_pid INTEGER)")
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=30)
 
-    def claim(self, policies: list[str]):
+    def claim(
+        self,
+        policies: list[str],
+        *,
+        preferred_group: str | None = None,
+        spread_groups: bool = False,
+    ):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT id, previous_policy FROM jobs WHERE pid IS NULL AND done=0 "
-                             "AND attempts<2 ORDER BY id LIMIT 1").fetchone()
+            row = None
+            if preferred_group is not None:
+                row = db.execute(
+                    "SELECT id, previous_policy FROM jobs WHERE pid IS NULL AND done=0 "
+                    "AND attempts<2 AND group_key=? ORDER BY id LIMIT 1",
+                    (preferred_group,),
+                ).fetchone()
+            if row is None and spread_groups:
+                pending_groups = db.execute(
+                    "SELECT group_key, COUNT(*), MIN(id) FROM jobs "
+                    "WHERE pid IS NULL AND done=0 AND attempts<2 AND group_key IS NOT NULL "
+                    "GROUP BY group_key"
+                ).fetchall()
+                if pending_groups:
+                    running = dict(
+                        db.execute(
+                            "SELECT group_key, COUNT(*) FROM jobs "
+                            "WHERE pid IS NOT NULL AND group_key IS NOT NULL GROUP BY group_key"
+                        )
+                    )
+                    best_group = min(
+                        pending_groups,
+                        key=lambda item: (-item[1] / (running.get(item[0], 0) + 1), item[2]),
+                    )[0]
+                    row = db.execute(
+                        "SELECT id, previous_policy FROM jobs WHERE pid IS NULL AND done=0 "
+                        "AND attempts<2 AND group_key=? ORDER BY id LIMIT 1",
+                        (best_group,),
+                    ).fetchone()
+            if row is None:
+                row = db.execute(
+                    "SELECT id, previous_policy FROM jobs WHERE pid IS NULL AND done=0 "
+                    "AND attempts<2 ORDER BY id LIMIT 1"
+                ).fetchone()
             if row is None:
                 return None
             counts = dict(db.execute("SELECT policy, COUNT(*) FROM jobs WHERE pid IS NOT NULL "
                                      "GROUP BY policy"))
             policy = min(policies, key=lambda value: (value == row[1], counts.get(value, 0)))
-            db.execute("UPDATE jobs SET pid=?, policy=?, attempts=attempts+1 WHERE id=?",
-                       (os.getpid(), policy, row[0]))
+            db.execute(
+                "UPDATE jobs SET pid=?, policy=?, attempts=attempts+1 WHERE id=?",
+                (os.getpid(), policy, row[0]),
+            )
             return row[0], policy
 
     def register_simulator(self, pid):
@@ -170,15 +222,20 @@ class WorkQueue:
 
     def release(self, job_id: int, done: bool) -> bool:
         with closing(self.connect()) as db, db:
-            db.execute("UPDATE jobs SET pid=NULL, previous_policy=policy, policy=NULL, done=? WHERE id=?",
-                       (int(done), job_id))
+            db.execute(
+                "UPDATE jobs SET pid=NULL, previous_policy=policy, policy=NULL, done=? WHERE id=?",
+                (int(done), job_id),
+            )
             return not done and db.execute(
                 "SELECT attempts FROM jobs WHERE id=?", (job_id,),
             ).fetchone()[0] >= 2
 
     def recover(self, pid: int):
         with closing(self.connect()) as db, db:
-            db.execute("UPDATE jobs SET pid=NULL, previous_policy=policy, policy=NULL WHERE pid=?", (pid,))
+            db.execute(
+                "UPDATE jobs SET pid=NULL, previous_policy=policy, policy=NULL WHERE pid=?",
+                (pid,),
+            )
 
     def remaining(self) -> int:
         with closing(self.connect()) as db:
@@ -197,11 +254,15 @@ class RolloutDispatcher:
         self.policies = json.loads(os.environ["EASYWAM_POLICY_ENDPOINTS"])
 
     @contextmanager
-    def job(self):
+    def job(self, *, preferred_group: str | None = None, spread_groups: bool = False):
         ready = [path for path in self.policies if Path(path + ".ready").exists()]
         if not ready and self.queue.pending():
             raise RuntimeError("No policy replica is ready.")
-        claimed = self.queue.claim(ready) if ready else None
+        claimed = (
+            self.queue.claim(ready, preferred_group=preferred_group, spread_groups=spread_groups)
+            if ready
+            else None
+        )
         if claimed is None:
             yield None
             return
@@ -250,17 +311,27 @@ def run_eval_preflight(command, *, cwd=None, env=None):
         terminate_process_groups([process])
 
 
-def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log_dir: Path,
-                     configure_render=None):
+def run_worker_pools(
+    specs,
+    *,
+    env_slots: list[WorkerSlot],
+    task_file: Path,
+    log_dir: Path,
+    configure_render=None,
+    group_fn=None,
+    use_mps: bool = True,
+):
     """Specs carry the existing Hydra command and benchmark-specific environment."""
-    count = sum(bool(line.strip()) for line in task_file.read_text(encoding="utf-8").splitlines())
+    lines = [line for line in task_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    count = len(lines)
     if count == 0:
         return
     if not specs or not env_slots:
         raise ValueError("Evaluation requires policy and simulator workers.")
+    groups = [group_fn(line) for line in lines] if group_fn is not None else None
     with tempfile.TemporaryDirectory(prefix="easywam-", dir="/tmp") as runtime:
         root = Path(runtime)
-        work = WorkQueue(root / "jobs.db", count)
+        work = WorkQueue(root / "jobs.db", count, groups=groups)
         endpoints = [str(root / f"p{index}") for index in range(len(specs))]
         policy_processes = {}
         sim_processes = {}
@@ -276,22 +347,42 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
 
         # A lightweight rollout host starts the assigned environments for each GPU.
         specs_by_gpu = {}
+        policy_counts_by_gpu: dict[int, int] = {}
         for spec in specs:
-            specs_by_gpu.setdefault(int(spec[2]["CUDA_VISIBLE_DEVICES"]), spec)
+            gpu_id = int(spec[2]["CUDA_VISIBLE_DEVICES"])
+            specs_by_gpu.setdefault(gpu_id, spec)
+            policy_counts_by_gpu[gpu_id] = policy_counts_by_gpu.get(gpu_id, 0) + 1
         hosts = [
-            (specs_by_gpu[gpu_id], count)
-            for gpu_id, count in count_workers_by_gpu(env_slots).items()
+            (specs_by_gpu[gpu_id], env_count)
+            for gpu_id, env_count in count_workers_by_gpu(env_slots).items()
         ]
 
+        mps = None
+        if use_mps and any(replicas > 1 for replicas in policy_counts_by_gpu.values()):
+            from experiments.cuda_mps import CudaMpsSession
+
+            mps = CudaMpsSession(gpu_ids=list(policy_counts_by_gpu), log_dir=log_dir / "mps")
+            mps.start()
+            logging.info("Started CUDA MPS session for policy replicas on GPUs %s", list(policy_counts_by_gpu))
+
+        eval_started: float | None = None
         try:
             for i, spec in enumerate(specs):
-                policy_processes[i] = launch(spec, "policy", i, EASYWAM_POLICY_ENDPOINT=endpoints[i])
+                command, cwd, env = spec
+                policy_env = env.copy()
+                if mps is not None:
+                    policy_env.update(mps.client_env(int(env["CUDA_VISIBLE_DEVICES"])))
+                policy_processes[i] = launch(
+                    (command, cwd, policy_env), "policy", i, EASYWAM_POLICY_ENDPOINT=endpoints[i]
+                )
             deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
             while True:
                 for i, process in list(policy_processes.items()):
                     timed_out = (time.monotonic() >= deadline
                                  and not Path(endpoints[i] + ".ready").exists())
                     if process.poll() is not None or timed_out:
+                        if mps is not None:
+                            mps.terminate_clients(process.pid)
                         terminate_process_groups([process])
                         Path(endpoints[i] + ".ready").unlink(missing_ok=True)
                         Path(endpoints[i]).unlink(missing_ok=True)
@@ -302,6 +393,8 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
                         break
                     raise RuntimeError(f"All policy replicas exited; see {log_dir}")
                 if any(Path(path + ".ready").exists() for path in endpoints):
+                    if eval_started is None:
+                        eval_started = time.monotonic()
                     for i, ((command, cwd, env), env_count) in enumerate(hosts):
                         if i in sim_processes or not work.pending():
                             continue
@@ -312,7 +405,7 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
                         started_sims.add(i)
                         env = env.copy()
                         if configure_render is not None:
-                            configure_render(env, env_count)
+                            configure_render(env)
                         sim_processes[i] = launch(
                             (command, cwd, env), "sim", i,
                             EASYWAM_WORK_QUEUE=str(work.path),
@@ -332,13 +425,26 @@ def run_worker_pools(specs, *, env_slots: list[WorkerSlot], task_file: Path, log
                 if not sim_processes and len(restarts) == len(hosts):
                     raise RuntimeError(f"Simulator hosts exhausted their restarts; see {log_dir}")
                 time.sleep(.1)
+            if eval_started is not None:
+                elapsed = max(time.monotonic() - eval_started, 1e-6)
+                completed = count - work.remaining()
+                logging.info(
+                    "Evaluation pool finished %d/%d work items in %.1fs (%.2f items/min)",
+                    completed, count, elapsed, completed * 60.0 / elapsed,
+                )
             if missing := work.remaining():
                 raise RuntimeError(f"{missing} work items failed; see {log_dir}")
         finally:
             try:
-                terminate_process_groups([*sim_processes.values(), *policy_processes.values()])
+                terminate_process_groups(sim_processes.values())
+                if mps is not None:
+                    for process in policy_processes.values():
+                        mps.terminate_clients(process.pid)
+                terminate_process_groups(policy_processes.values())
             finally:
                 work.kill_simulators()
+                if mps is not None:
+                    mps.stop()
 
 
 def run_client_pool(jobs, slots, policies, run_job, abort, on_error=None):
@@ -421,8 +527,7 @@ def evaluation_directory(output_dir: Path, cfg, *, check_config: bool = True):
 
     def identity(config):
         values = OmegaConf.to_container(config, resolve=False)
-        for key in ("gpu_id", "WORKER"):
-            values.pop(key, None)
+        values.pop("WORKER", None)
         evaluation = values["EVALUATION"]
         for key in ("output_dir", "progress", "timing_enabled", "device"):
             evaluation.pop(key, None)
@@ -451,13 +556,28 @@ def evaluation_directory(output_dir: Path, cfg, *, check_config: bool = True):
             yield
 
 
-def configure_osmesa_worker_env(env: MutableMapping[str, str], _concurrent_envs: int) -> str:
+def filter_hydra_overrides(
+    overrides: Sequence[str],
+    blocked_keys: Sequence[str] = (),
+) -> list[str]:
+    blocked = set(blocked_keys)
+    return [
+        value
+        for value in overrides
+        if not (
+            (key := value.split("=", 1)[0].lstrip("+~")) in blocked
+            or key.startswith(("MULTIRUN.", "WORKER.", "hydra."))
+        )
+    ]
+
+
+def configure_osmesa_worker_env(env: MutableMapping[str, str]) -> str:
     env["MUJOCO_GL"] = "osmesa"
     env["PYOPENGL_PLATFORM"] = "osmesa"
     return "osmesa"
 
 
-def configure_egl_worker_env(env: MutableMapping[str, str], _concurrent_envs: int) -> str:
+def configure_egl_worker_env(env: MutableMapping[str, str]) -> str:
     env["MUJOCO_GL"] = "egl"
     env["PYOPENGL_PLATFORM"] = "egl"
     env["MUJOCO_EGL_DEVICE_ID"] = env["CUDA_VISIBLE_DEVICES"]

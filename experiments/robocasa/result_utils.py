@@ -13,8 +13,6 @@ from typing import Any, Iterable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from experiments.result_io import NumpyEncoder, write_json_atomic as _write_json
-
 
 def task_result_path(output_dir: Path, task_set: str, task_name: str) -> Path:
     if not task_set or "/" in task_set or not task_name or "/" in task_name:
@@ -53,10 +51,6 @@ def valid_result_path(
         return path if valid else None
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
-
-
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    _write_json(path, payload, indent=2, cls=NumpyEncoder)
 
 
 def summarize_results(

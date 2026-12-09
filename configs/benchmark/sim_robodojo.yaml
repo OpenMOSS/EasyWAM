@@ -6,7 +6,6 @@ defaults:
   - _self_
 
 ckpt: null
-gpu_id: 0
 
 model:
   backbone:
@@ -30,8 +29,6 @@ EVALUATION:
   replan_steps: 24
   num_inference_steps: ${eval_num_inference_steps}
   sigma_shift: null
-  text_cfg_scale: 1.0
-  negative_prompt: ""
   rand_device: cpu
   timing_enabled: false
   torch_compile: false
@@ -56,15 +53,4 @@ MULTIRUN:
   sim_envs_per_gpu: 10
   inference_batch_size: 4
   inference_batch_wait_ms: 3
-  prompt_cache_size: 20
-
-hydra:
-  job:
-    chdir: false
-  run:
-    dir: .
-  output_subdir: null
-  job_logging:
-    handlers:
-      file:
-        filename: /dev/null
+  prompt_cache_size: 32

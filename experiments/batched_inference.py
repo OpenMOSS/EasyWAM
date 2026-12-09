@@ -9,6 +9,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 
@@ -80,6 +81,7 @@ class _Request:
     operation: str
     prompt: str
     image: torch.Tensor
+    image_is_uint8: bool
     proprio: torch.Tensor | None
     seed: int | None
     kwargs: dict[str, Any]
@@ -96,12 +98,14 @@ class DynamicInferenceBatcher:
         max_batch_size: int,
         wait_ms: float,
         prompt_cache_size: int,
+        stats_interval_seconds: float = 30.0,
     ) -> None:
         if max_batch_size <= 0 or wait_ms < 0:
             raise ValueError("max_batch_size must be positive and wait_ms must be non-negative.")
         self.model = model
         self.max_batch_size = int(max_batch_size)
         self.wait_seconds = float(wait_ms) / 1000.0
+        self._stats_interval_seconds = max(0.0, float(stats_interval_seconds))
         self.prompt_cache = PromptContextCache(model, max_entries=prompt_cache_size)
         self._queue: queue.Queue[_Request | None] = queue.Queue()
         self._deferred: deque[_Request] = deque()
@@ -111,38 +115,58 @@ class DynamicInferenceBatcher:
         self._lock = threading.Lock()
         self._batches = 0
         self._requests = 0
+        self._max_batch_seen = 0
         self._queue_seconds = 0.0
         self._inference_seconds = 0.0
+        self._last_heartbeat = time.monotonic()
         self._thread.start()
 
     @staticmethod
-    def _key(operation: str, image: torch.Tensor, proprio: torch.Tensor | None, kwargs: dict[str, Any]):
+    def _key(
+        operation: str,
+        image: torch.Tensor,
+        image_is_uint8: bool,
+        proprio: torch.Tensor | None,
+        kwargs: dict[str, Any],
+    ):
         static_values = tuple(sorted((key, repr(value)) for key, value in kwargs.items()))
         return (
             operation,
             tuple(image.shape[-3:]),
+            image_is_uint8,
             None if proprio is None else tuple(proprio.shape[-1:]),
             static_values,
         )
+
+    @staticmethod
+    def _prepare_image(input_image: torch.Tensor | np.ndarray) -> tuple[torch.Tensor, bool]:
+        if isinstance(input_image, np.ndarray):
+            if input_image.dtype != np.uint8 or input_image.ndim != 3 or input_image.shape[2] != 3:
+                raise ValueError(
+                    f"NumPy input_image must be uint8 [H,W,3], got {input_image.dtype} {input_image.shape}"
+                )
+            if not input_image.flags.c_contiguous or not input_image.flags.writeable:
+                input_image = np.ascontiguousarray(input_image).copy()
+            return torch.from_numpy(input_image), True
+        if input_image.ndim == 4 and input_image.shape[0] == 1:
+            input_image = input_image[0]
+        if input_image.ndim != 3 or input_image.shape[0] != 3:
+            raise ValueError(f"Request image must be [3,H,W], got {tuple(input_image.shape)}")
+        return input_image.detach().to(device="cpu", dtype=torch.float32), False
 
     def submit(
         self,
         operation: str,
         *,
         prompt: str,
-        input_image: torch.Tensor,
+        input_image: torch.Tensor | np.ndarray,
         proprio: torch.Tensor | None,
         seed: int | None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         if operation not in {"action", "joint"}:
             raise ValueError(f"Unsupported inference operation: {operation}")
-        if input_image.ndim == 4 and input_image.shape[0] == 1:
-            input_image = input_image[0]
-        if input_image.ndim != 3:
-            raise ValueError(f"Request image must be [C,H,W], got {tuple(input_image.shape)}")
-        if input_image.shape[0] != 3:
-            raise ValueError(f"Request image must have 3 channels, got {input_image.shape[0]}")
+        image, image_is_uint8 = self._prepare_image(input_image)
         if proprio is not None and proprio.ndim == 2 and proprio.shape[0] == 1:
             proprio = proprio[0]
         if proprio is not None and proprio.ndim != 1:
@@ -151,11 +175,12 @@ class DynamicInferenceBatcher:
         request = _Request(
             operation=operation,
             prompt=str(prompt),
-            image=input_image.detach().to(device="cpu", dtype=torch.float32),
+            image=image,
+            image_is_uint8=image_is_uint8,
             proprio=None if proprio is None else proprio.detach().to(device="cpu", dtype=torch.float32),
             seed=seed,
             kwargs=dict(kwargs),
-            key=self._key(operation, input_image, proprio, kwargs),
+            key=self._key(operation, image, image_is_uint8, proprio, kwargs),
             submitted_at=time.perf_counter(),
             future=future,
         )
@@ -196,18 +221,33 @@ class DynamicInferenceBatcher:
         self._deferred = remaining_requests
         return batch
 
+    def _to_device_images(self, requests: list[_Request]) -> torch.Tensor:
+        target_device = torch.device(self.model.device)
+        use_cuda = target_device.type == "cuda"
+        stacked = torch.stack([request.image for request in requests])
+        if use_cuda:
+            stacked = stacked.pin_memory()
+        if requests[0].image_is_uint8:
+            images = stacked.to(device=target_device, non_blocking=use_cuda).permute(0, 3, 1, 2)
+            images = images.to(dtype=torch.float32).mul_(2.0 / 255.0).sub_(1.0)
+            return images.to(dtype=self.model.torch_dtype)
+        return stacked.to(device=target_device, dtype=self.model.torch_dtype, non_blocking=use_cuda)
+
     def _execute(self, requests: list[_Request]) -> None:
         execution_started = time.perf_counter()
         queue_seconds = sum(execution_started - request.submitted_at for request in requests)
-        images = torch.stack([request.image for request in requests]).to(
-            device=self.model.device, dtype=self.model.torch_dtype
-        )
+        target_device = torch.device(self.model.device)
+        use_cuda = target_device.type == "cuda"
+        images = self._to_device_images(requests)
         proprio = None
         if requests[0].proprio is not None:
             if any(request.proprio is None for request in requests):
                 raise ValueError("Cannot batch requests with mixed proprio presence.")
-            proprio = torch.stack([request.proprio for request in requests]).to(
-                device=self.model.device, dtype=self.model.torch_dtype
+            stacked_proprio = torch.stack([request.proprio for request in requests])
+            if use_cuda:
+                stacked_proprio = stacked_proprio.pin_memory()
+            proprio = stacked_proprio.to(
+                device=target_device, dtype=self.model.torch_dtype, non_blocking=use_cuda
             )
         prompt_encode_before = self.prompt_cache.encode_seconds
         context, context_mask = self.prompt_cache.get_many(
@@ -250,8 +290,30 @@ class DynamicInferenceBatcher:
         with self._lock:
             self._batches += 1
             self._requests += len(requests)
+            self._max_batch_seen = max(self._max_batch_seen, len(requests))
             self._queue_seconds += queue_seconds
             self._inference_seconds += elapsed
+        self._maybe_log_heartbeat()
+
+    def _maybe_log_heartbeat(self) -> None:
+        if self._stats_interval_seconds <= 0:
+            return
+        now = time.monotonic()
+        if now - self._last_heartbeat < self._stats_interval_seconds:
+            return
+        self._last_heartbeat = now
+        summary = self.stats()
+        logging.info(
+            "Dynamic inference heartbeat: requests=%d batches=%d mean_batch=%.2f max_batch=%d "
+            "queue_ms=%.1f infer_s=%.2f pending=%d",
+            int(summary["requests"]),
+            int(summary["batches"]),
+            summary["mean_batch_size"],
+            int(summary["max_batch_size"]),
+            summary["mean_queue_seconds"] * 1000.0,
+            summary["inference_seconds"],
+            self._queue.qsize() + len(self._deferred),
+        )
 
     def _run(self) -> None:
         while True:
@@ -278,6 +340,7 @@ class DynamicInferenceBatcher:
                 "requests": float(requests),
                 "batches": float(batches),
                 "mean_batch_size": requests / batches if batches else 0.0,
+                "max_batch_size": float(self._max_batch_seen),
                 "mean_queue_seconds": self._queue_seconds / requests if requests else 0.0,
                 "inference_seconds": self._inference_seconds,
                 "prompt_encode_seconds": self.prompt_cache.encode_seconds,

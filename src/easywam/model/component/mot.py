@@ -13,7 +13,6 @@ from .attention import (
 )
 from ..backbone.protocol import (
     BLOCK_PROTOCOL_STAGED,
-    BLOCK_PROTOCOL_STANDARD,
     SUPPORTED_BLOCK_PROTOCOLS,
 )
 from easywam.utils.logging_config import get_logger

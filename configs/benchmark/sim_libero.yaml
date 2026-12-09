@@ -6,7 +6,6 @@ defaults:
   - _self_
 
 ckpt: null
-gpu_id: 0
 
 model:
   backbone:
@@ -43,8 +42,6 @@ EVALUATION:
   action_horizon: null
   num_inference_steps: ${eval_num_inference_steps}
   sigma_shift: null
-  text_cfg_scale: 1.0
-  negative_prompt: ""
   rand_device: cpu
 
   # Optional external inputs
@@ -66,20 +63,8 @@ MULTIRUN:
   sim_envs_per_gpu: 20
   inference_batch_size: 1
   inference_batch_wait_ms: 5
-  prompt_cache_size: 20
+  prompt_cache_size: 32
 
 # Internal worker arguments populated by run_libero_manager.py.
 WORKER:
   task_file: null
-  worker_index: 0
-
-hydra:
-  job:
-    chdir: false
-  run:
-    dir: .
-  output_subdir: null
-  job_logging:
-    handlers:
-      file:
-        filename: /dev/null

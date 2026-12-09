@@ -1,9 +1,8 @@
 import logging
 from typing import Optional
-import os
 
-import torch.distributed as dist
 from rich.logging import RichHandler
+from easywam.utils.pytorch_utils import is_rank0
 
 
 def setup_logging(
@@ -14,7 +13,7 @@ def setup_logging(
     preserve_hydra_handlers: bool = True
 ) -> None:
     if is_main_process is None:
-        is_main_process = _is_main_process()
+        is_main_process = is_rank0()
 
     root_logger = logging.getLogger()
     
@@ -61,21 +60,11 @@ def setup_logging(
         root_logger.setLevel(logging.ERROR)
 
 
-def _is_main_process() -> bool:
-    if dist is not None and dist.is_available() and dist.is_initialized():
-        return dist.get_rank() == 0
-
-    for key in ("RANK", "SLURM_PROCID", "LOCAL_RANK"):
-        if key in os.environ:
-            return os.environ.get(key, "0") in ("0", "0\n", "")
-
-    return True
-
 def get_logger(name: str = __name__, level: int = logging.INFO) -> logging.Logger:
     logger = logging.getLogger(name)
     logger.setLevel(level)
 
-    if not _is_main_process():
+    if not is_rank0():
         logger.propagate = False
         logger.disabled = True
 

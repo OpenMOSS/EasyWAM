@@ -5,7 +5,6 @@
 
 from dataclasses import dataclass
 
-PROTOCOL_VERSION = "robocasa365-multitask-v1"
 SCENE_SPLIT = "pretrain"
 EPISODES_PER_TASK = 50
 NATIVE_ENVS = 5

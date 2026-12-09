@@ -82,7 +82,7 @@ def _run_client_with_retries(
     return code
 
 
-@hydra.main(version_base="1.3", config_path="../../configs", config_name="benchmark/sim_robodojo.yaml")
+@hydra.main(version_base=None, config_path="../../configs", config_name="benchmark/sim_robodojo.yaml")
 def main(cfg: DictConfig) -> None:
     if str(cfg.EVALUATION.action_type) != "joint":
         raise ValueError("RoboDojo EasyWAM evaluation requires action_type=joint.")
@@ -183,11 +183,7 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
     if int(multirun.inference_batch_size) <= 0:
         raise ValueError("inference_batch_size must be positive.")
     log_dir = output_dir / "logs"
-    worker_dir = output_dir / "workers"
     log_dir.mkdir(parents=True, exist_ok=True)
-    worker_dir.mkdir(parents=True, exist_ok=True)
-    task_file = worker_dir / "pending_jobs.jsonl"
-    create_task_file(task_file, pending)
     server_config = policy_config(cfg, checkpoint, stats)
     servers: list[subprocess.Popen] = []
     clients: list[subprocess.Popen] = []
@@ -201,6 +197,16 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
             terminate_process_groups(clients)
             clients.clear()
 
+    mps = None
+    policy_counts: dict[int, int] = {}
+    for slot in policy_slots:
+        policy_counts[slot.gpu_id] = policy_counts.get(slot.gpu_id, 0) + 1
+    if str(cfg.EVALUATION.get("device") or "cuda") != "cpu" and any(c > 1 for c in policy_counts.values()):
+        from experiments.cuda_mps import CudaMpsSession
+
+        mps = CudaMpsSession(gpu_ids=list(policy_counts), log_dir=log_dir / "mps")
+        mps.start()
+
     try:
         for slot in policy_slots:
             port = free_port()
@@ -209,6 +215,8 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
             handles.append(log)
             env = os.environ.copy()
             env["CUDA_VISIBLE_DEVICES"] = str(slot.gpu_id)
+            if mps is not None:
+                env.update(mps.client_env(slot.gpu_id))
             env["PYTHONUNBUFFERED"] = "1"
             command = server_command(root, port, server_config)
             server = subprocess.Popen(
@@ -250,7 +258,12 @@ def _run_locked(cfg, output_dir, root, jobs, checkpoint, stats, create_only):
         run_client_pool(pending, env_slots, dict(zip(map(str, ports), servers)), run_one, abort)
     finally:
         abort()
+        if mps is not None:
+            for server in servers:
+                mps.terminate_clients(server.pid)
         terminate_process_groups(servers)
+        if mps is not None:
+            mps.stop()
         for handle in handles:
             handle.close()
         rows = summarize_results(output_dir, jobs, identities)

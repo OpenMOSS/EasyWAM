@@ -60,7 +60,7 @@ def run_job(process, job, endpoint, output, log, *, packet, last):
     raise RuntimeError(f"RoboTwin simulator returned no terminal result for {job}.")
 
 
-@hydra.main(version_base="1.3", config_path="../../configs", config_name="benchmark/sim_robotwin.yaml")
+@hydra.main(version_base=None, config_path="../../configs", config_name="benchmark/sim_robotwin.yaml")
 def main(cfg: DictConfig) -> None:
     checkpoint = _resolve_path(str(cfg.ckpt))
     if os.environ.get("EASYWAM_POOL_ROLE") == "policy":
@@ -116,13 +116,16 @@ def main(cfg: DictConfig) -> None:
         log_path = output / "logs" / f"native_{cfg.gpu_id}_{os.getpid()}_{index:03d}.log"
         with log_path.open("a", encoding="utf-8") as log, ExitStack() as simulator:
             process = None
+            last_group = None
             while True:
-                with dispatcher.job() as claimed:
+                with dispatcher.job(preferred_group=last_group, spread_groups=True) as claimed:
                     if claimed is None:
                         return
                     packet, raw, endpoint = claimed
                     jobs = [job for job in json.loads(raw) if read_episode(output, job) is None]
-                    for index, job in enumerate(jobs):
+                    if jobs:
+                        last_group = f"{jobs[0]['task_config']}:{jobs[0]['task_name']}"
+                    for ep_idx, job in enumerate(jobs):
                         for attempt in (1, 2):
                             try:
                                 if not Path(endpoint + ".ready").exists():
@@ -131,7 +134,7 @@ def main(cfg: DictConfig) -> None:
                                 if process is None:
                                     process = simulator.enter_context(start_simulator())
                                 run_job(process, job, endpoint, output, log,
-                                        packet=packet, last=index == len(jobs) - 1)
+                                        packet=packet, last=ep_idx == len(jobs) - 1)
                             except Exception:
                                 logging.exception("RoboTwin packet %s episode %s failed on attempt %s",
                                                   packet, job["episode_id"], attempt)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from experiments.rollout_pool import (
     run_client_pool,
     terminate_process_groups,
 )
+from experiments.vlabench.eval_vlabench_worker import DONE_MARKER
 from experiments.vlabench.vlabench_utils import build_jobs, make_manifest, upstream_identity
 from experiments.vlabench.result_utils import is_complete, result_path, summarize_results, write_json_atomic
 from easywam.utils.config_resolvers import register_default_resolvers
@@ -123,9 +125,56 @@ def _run_locked(cfg, output, root, jobs, upstream):
     (output / "workers").mkdir(exist_ok=True)
     (output / "logs").mkdir(exist_ok=True)
     processes, handles, urls = [], [], []
-    simulator_processes = set()
+    simulator_processes: dict[int, subprocess.Popen] = {}
     simulator_lock = threading.Lock()
     stopping = threading.Event()
+
+    def _close_slot_worker(slot_index: int) -> None:
+        with simulator_lock:
+            process = simulator_processes.pop(slot_index, None)
+        if process is None:
+            return
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        terminate_process_groups([process])
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+
+    def _ensure_slot_worker(slot) -> subprocess.Popen:
+        with simulator_lock:
+            existing = simulator_processes.get(slot.worker_index)
+            if existing is not None and existing.poll() is None:
+                return existing
+            if stopping.is_set():
+                raise RuntimeError("Evaluation interrupted")
+            command = [
+                simulator_python, "-u", str(ROOT / "experiments/vlabench/eval_vlabench_worker.py"),
+                "--root", str(root),
+                "--request-timeout", str(ev.request_timeout_seconds),
+                "--gripper-threshold", str(ev.gripper_threshold),
+                "--gripper-width", str(ev.gripper_width),
+                "--video-mode", str(ev.video_mode),
+            ]
+            if ev.episode_horizon is not None:
+                command.extend(["--horizon", str(ev.episode_horizon)])
+            environment = os.environ.copy()
+            environment.update(MUJOCO_GL=str(ev.render_backend), PYTHONUNBUFFERED="1",
+                               CUDA_VISIBLE_DEVICES="", VLABENCH_ROOT=str(root / "VLABench"))
+            if not cpu_mode and ev.render_backend == "egl":
+                environment["MUJOCO_EGL_DEVICE_ID"] = str(slot.gpu_id)
+            process = subprocess.Popen(
+                command, cwd=ROOT, env=environment,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                bufsize=0, start_new_session=True,
+            )
+            simulator_processes[slot.worker_index] = process
+            return process
 
     def run_one(slot, _index, job, url, server):
         if stopping.is_set():
@@ -136,44 +185,55 @@ def _run_locked(cfg, output, root, jobs, upstream):
         key = f"{job['track']}_{job['task_name']}_{job['episode_id']:04d}"
         job_file = output / "workers" / f"{key}.json"
         write_json_atomic(job_file, job)
-        command = [simulator_python, str(ROOT / "experiments/vlabench/eval_vlabench_worker.py"),
-                   "--root", str(root), "--job", str(job_file), "--result", str(destination),
-                   "--server", url, "--fingerprint", fingerprint,
-                   "--request-timeout", str(ev.request_timeout_seconds),
-                   "--gripper-threshold", str(ev.gripper_threshold), "--gripper-width", str(ev.gripper_width),
-                   "--video-mode", str(ev.video_mode)]
-        if ev.episode_horizon is not None:
-            command.extend(["--horizon", str(ev.episode_horizon)])
-        environment = os.environ.copy()
-        environment.update(MUJOCO_GL=str(ev.render_backend), PYTHONUNBUFFERED="1",
-                           CUDA_VISIBLE_DEVICES="", VLABENCH_ROOT=str(root / "VLABench"))
-        if not cpu_mode and ev.render_backend == "egl":
-            environment["MUJOCO_EGL_DEVICE_ID"] = str(slot.gpu_id)
-        with (output / "logs" / f"{key}.log").open("a") as log:
-            with simulator_lock:
-                if stopping.is_set():
-                    raise RuntimeError("Evaluation interrupted")
-                process = subprocess.Popen(
-                    command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                simulator_processes.add(process)
-            deadline = time.monotonic() + float(ev.episode_timeout_seconds)
-            try:
-                while (code := process.poll()) is None:
+        process = _ensure_slot_worker(slot)
+        deadline = time.monotonic() + float(ev.episode_timeout_seconds)
+        spec = {
+            "job": str(job_file),
+            "result": str(destination),
+            "server": url,
+            "fingerprint": fingerprint,
+        }
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write((json.dumps(spec) + "\n").encode("utf-8"))
+            process.stdin.flush()
+            stdout_fd = process.stdout.fileno()
+            buffer = bytearray()
+            done = False
+            with (output / "logs" / f"{key}.log").open("a", encoding="utf-8") as log:
+                while not done:
                     if stopping.is_set() or server.poll() is not None:
                         raise RuntimeError("VLABench evaluation or policy server stopped.")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Simulator episode timed out")
-                    stopping.wait(min(1, remaining))
-            finally:
-                with simulator_lock:
-                    if process in simulator_processes:
-                        terminate_process_groups([process])
-                        simulator_processes.discard(process)
-        if code or not is_complete(output, job, fingerprint):
-            raise RuntimeError(f"Simulator did not complete (exit={code}); see {key}.log")
+                    ready, _, _ = select.select([stdout_fd], [], [], min(1.0, remaining))
+                    if not ready:
+                        if process.poll() is not None:
+                            raise RuntimeError(f"Simulator exited (exit={process.returncode}); see {key}.log")
+                        continue
+                    chunk = os.read(stdout_fd, 4096)
+                    if not chunk:
+                        code = process.poll()
+                        raise RuntimeError(f"Simulator closed stdout (exit={code}); see {key}.log")
+                    buffer.extend(chunk)
+                    while (newline := buffer.find(b"\n")) != -1:
+                        line = bytes(buffer[:newline + 1]).decode("utf-8", errors="replace")
+                        del buffer[:newline + 1]
+                        log.write(line)
+                        log.flush()
+                        if line.startswith(DONE_MARKER):
+                            outcome = json.loads(line[len(DONE_MARKER):])
+                            if not outcome.get("ok"):
+                                raise RuntimeError(outcome.get("error", f"Simulator failed; see {key}.log"))
+                            done = True
+                            break
+        except BaseException:
+            _close_slot_worker(slot.worker_index)
+            raise
+        if not is_complete(output, job, fingerprint):
+            _close_slot_worker(slot.worker_index)
+            raise RuntimeError(f"Simulator did not complete; see {key}.log")
 
     def record_error(_index, job, error):
         if not is_complete(output, job, fingerprint):
@@ -185,8 +245,26 @@ def _run_locked(cfg, output, root, jobs, upstream):
     def abort():
         stopping.set()
         with simulator_lock:
-            terminate_process_groups(simulator_processes)
+            active = list(simulator_processes.values())
             simulator_processes.clear()
+        for process in active:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+        terminate_process_groups(active)
+
+    mps = None
+    if not cpu_mode:
+        policy_counts: dict[int, int] = {}
+        for slot in slots:
+            policy_counts[slot.gpu_id] = policy_counts.get(slot.gpu_id, 0) + 1
+        if any(c > 1 for c in policy_counts.values()):
+            from experiments.cuda_mps import CudaMpsSession
+
+            mps = CudaMpsSession(gpu_ids=list(policy_counts), log_dir=output / "logs" / "mps")
+            mps.start()
 
     try:
         for slot in slots:
@@ -202,6 +280,8 @@ def _run_locked(cfg, output, root, jobs, upstream):
             env = os.environ.copy()
             env.update(CUDA_VISIBLE_DEVICES="" if cpu_mode else str(slot.gpu_id),
                        PYTHONUNBUFFERED="1")
+            if mps is not None:
+                env.update(mps.client_env(slot.gpu_id))
             process = subprocess.Popen([sys.executable, str(ROOT / "experiments/vlabench/policy.py"),
                                         "--config", str(config_path), "--port", str(port)],
                                        cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -215,7 +295,12 @@ def _run_locked(cfg, output, root, jobs, upstream):
                         run_one, abort, record_error)
     finally:
         abort()
+        if mps is not None:
+            for process in processes:
+                mps.terminate_clients(process.pid)
         terminate_process_groups(processes)
+        if mps is not None:
+            mps.stop()
         for handle in handles:
             handle.close()
         result = summarize_results(output, jobs, fingerprint)
@@ -224,7 +309,7 @@ def _run_locked(cfg, output, root, jobs, upstream):
     return result
 
 
-@hydra.main(version_base="1.3", config_path="../../configs", config_name="benchmark/sim_vlabench")
+@hydra.main(version_base=None, config_path="../../configs", config_name="benchmark/sim_vlabench")
 def main(cfg):
     print(json.dumps(run(cfg), ensure_ascii=False))
 

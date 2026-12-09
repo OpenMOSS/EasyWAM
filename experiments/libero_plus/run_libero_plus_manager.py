@@ -29,6 +29,7 @@ from experiments.rollout_pool import (
     build_pool_slots,
     configure_osmesa_worker_env,
     evaluation_directory,
+    filter_hydra_overrides,
     resolve_gpu_ids,
     run_worker_pools,
 )
@@ -63,31 +64,6 @@ def _resolve_task_choice() -> str:
             "or another LIBERO task."
         )
     return str(choice)
-
-
-def _is_blocked_override(raw_override: str) -> bool:
-    key = raw_override.split("=", 1)[0].lstrip("+~")
-    blocked = {
-        "task",
-        "ckpt",
-        "gpu_id",
-        "EVALUATION.output_dir",
-        "EVALUATION.dataset_stats_path",
-    }
-    return (
-        key in blocked
-        or key.startswith("MULTIRUN.")
-        or key.startswith("WORKER.")
-        or key.startswith("hydra.")
-    )
-
-
-def _collect_worker_overrides() -> list[str]:
-    return [
-        value
-        for value in HydraConfig.get().overrides.task
-        if not _is_blocked_override(value)
-    ]
 
 
 def _resolve_dataset_stats_path(cfg: DictConfig) -> Optional[Path]:
@@ -133,13 +109,15 @@ def _run_workers(
     log_dir = output_dir / "logs"
     worker_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
-    extra_overrides = _collect_worker_overrides()
+    extra_overrides = filter_hydra_overrides(
+        HydraConfig.get().overrides.task,
+        ("task", "ckpt", "EVALUATION.output_dir", "EVALUATION.dataset_stats_path"),
+    )
     specs = []
     shared_task_path = worker_dir / "pending_episodes.jsonl"
     write_jsonl(shared_task_path, pending, sort_keys=True)
 
     for slot in slots:
-        worker_index = slot.worker_index
         gpu_id = slot.gpu_id
         command = [
             sys.executable,
@@ -148,10 +126,7 @@ def _run_workers(
             _string_override("ckpt", checkpoint),
             _string_override("EVALUATION.output_dir", output_dir),
             _string_override("EVALUATION.dataset_stats_path", dataset_stats),
-            f"gpu_id={gpu_id}",
             _string_override("WORKER.task_file", shared_task_path),
-            f"WORKER.worker_index={worker_index}",
-            f"MULTIRUN.workers_per_gpu={workers_per_gpu}",
             f"MULTIRUN.inference_batch_size={batch_size}",
             f"MULTIRUN.inference_batch_wait_ms={float(cfg.MULTIRUN.inference_batch_wait_ms)}",
             f"MULTIRUN.prompt_cache_size={int(cfg.MULTIRUN.prompt_cache_size)}",
@@ -163,13 +138,23 @@ def _run_workers(
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault("TORCH_SHOW_CPP_STACKTRACES", "1")
         specs.append((command, PROJECT_ROOT, env))
+    def _job_group(raw: str) -> str:
+        job = json.loads(raw)
+        return f"{job['suite']}:{job['task_id']}"
+
     run_worker_pools(
-        specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir, configure_render=configure_osmesa_worker_env,
+        specs,
+        env_slots=env_slots,
+        task_file=shared_task_path,
+        log_dir=log_dir,
+        configure_render=configure_osmesa_worker_env,
+        group_fn=_job_group,
+        use_mps=str(cfg.EVALUATION.get("device") or "cuda") != "cpu",
     )
 
 
 @hydra.main(
-    version_base="1.3",
+    version_base=None,
     config_path="../../configs",
     config_name="benchmark/sim_libero_plus.yaml",
 )

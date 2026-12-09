@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import os
@@ -42,6 +43,351 @@ def request(stream, operation, payload):
     if not success:
         raise RuntimeError(result)
     return result
+
+
+class GripperOnlyPlanner:
+    """Lightweight qpos eval planner avoiding cuRobo MotionGen warmup and VRAM."""
+
+    def __init__(self, robot_origion_pose, active_joints_name, all_joints, yml_path=None):
+        self.robot_origion_pose = robot_origion_pose
+        self.active_joints_name = active_joints_name
+        self.all_joints = all_joints
+        self.yml_path = yml_path
+
+    def plan_grippers(self, now_val, target_val):
+        num_step = 200
+        return {
+            "num_step": num_step,
+            "per_step": (target_val - now_val) / num_step,
+            "result": np.linspace(now_val, target_val, num_step),
+        }
+
+
+def install_gripper_only_planner():
+    from envs.robot.planner import MplibPlanner
+    from envs.robot.robot import Robot
+
+    def patched_set_planner(self, scene=None):
+        self.communication_flag = False
+        self.left_planner = GripperOnlyPlanner(
+            self.left_entity_origion_pose,
+            self.left_arm_joints_name,
+            [joint.get_name() for joint in self.left_entity.get_active_joints()],
+        )
+        self.right_planner = GripperOnlyPlanner(
+            self.right_entity_origion_pose,
+            self.right_arm_joints_name,
+            [joint.get_name() for joint in self.right_entity.get_active_joints()],
+        )
+        if self.need_topp:
+            self.left_mplib_planner = MplibPlanner(
+                self.left_urdf_path,
+                self.left_srdf_path,
+                self.left_move_group,
+                self.left_entity_origion_pose,
+                self.left_entity,
+                self.left_planner_type,
+                scene,
+            )
+            self.right_mplib_planner = MplibPlanner(
+                self.right_urdf_path,
+                self.right_srdf_path,
+                self.right_move_group,
+                self.right_entity_origion_pose,
+                self.right_entity,
+                self.right_planner_type,
+                scene,
+            )
+
+    Robot.set_planner = patched_set_planner
+
+
+class _SharedSapien:
+    engine = None
+    renderer = None
+
+
+def install_shared_engine():
+    import sapien.core as sapien
+    from sapien.render import set_global_config
+    from envs._base_task import Base_Task
+
+    if _SharedSapien.engine is None:
+        set_global_config(max_num_materials=50000, max_num_textures=50000)
+        sapien.render.set_camera_shader_dir("rt")
+        sapien.render.set_ray_tracing_samples_per_pixel(32)
+        sapien.render.set_ray_tracing_path_depth(8)
+        sapien.render.set_ray_tracing_denoiser("oidn")
+        _SharedSapien.engine = sapien.Engine()
+        _SharedSapien.renderer = sapien.SapienRenderer()
+        _SharedSapien.engine.set_renderer(_SharedSapien.renderer)
+
+    def setup_scene_on_shared_engine(self, **kwargs):
+        self.engine = _SharedSapien.engine
+        self.renderer = _SharedSapien.renderer
+        scene_config = sapien.SceneConfig()
+        self.scene = self.engine.create_scene(scene_config)
+        self.scene.set_timestep(kwargs.get("timestep", 1 / 250))
+        self.scene.add_ground(kwargs.get("ground_height", 0))
+        self.scene.default_physical_material = self.scene.create_physical_material(
+            kwargs.get("static_friction", 0.5),
+            kwargs.get("dynamic_friction", 0.5),
+            kwargs.get("restitution", 0),
+        )
+        self.scene.set_ambient_light(kwargs.get("ambient_light", [0.5, 0.5, 0.5]))
+        shadow = kwargs.get("shadow", True)
+        direction_lights = kwargs.get("direction_lights", [[[0, 0.5, -1], [0.5, 0.5, 0.5]]])
+        self.direction_light_lst = []
+        for direction_light in direction_lights:
+            if self.random_light:
+                direction_light[1] = [np.random.rand(), np.random.rand(), np.random.rand()]
+            self.direction_light_lst.append(
+                self.scene.add_directional_light(direction_light[0], direction_light[1], shadow=shadow)
+            )
+        point_lights = kwargs.get("point_lights", [[[1, 0, 1.8], [1, 1, 1]], [[-1, 0, 1.8], [1, 1, 1]]])
+        self.point_light_lst = []
+        for point_light in point_lights:
+            if self.random_light:
+                point_light[1] = [np.random.rand(), np.random.rand(), np.random.rand()]
+            self.point_light_lst.append(
+                self.scene.add_point_light(point_light[0], point_light[1], shadow=shadow)
+            )
+
+    Base_Task.setup_scene = setup_scene_on_shared_engine
+
+
+class _UnusedCamera:
+    def __init__(self, name):
+        self.name = name
+        self.entity = self
+
+    def set_pose(self, _pose):
+        return None
+
+    def __getattr__(self, attr):
+        raise RuntimeError(f"RoboTwin camera {self.name!r} was skipped because it is unread during eval.")
+
+
+class _LeanCameraScene:
+    UNUSED = ("observer_camera", "world_camera1")
+
+    def __init__(self, scene):
+        self._scene = scene
+
+    def add_camera(self, name, *args, **kwargs):
+        if name in self.UNUSED:
+            return _UnusedCamera(name)
+        return self._scene.add_camera(name, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._scene, name)
+
+
+def install_lean_cameras():
+    from envs._base_task import Base_Task
+    from envs.camera.camera import Camera
+
+    used_static = ("head_camera",)
+    fresh_load_camera = Base_Task.load_camera
+    fresh_rgba = Camera.get_rgba
+
+    def load_camera_lean(self, **kwargs):
+        scene = self.scene
+        self.scene = _LeanCameraScene(scene)
+        try:
+            fresh_load_camera(self, **kwargs)
+        finally:
+            self.scene = scene
+
+    def update_picture_lean(self):
+        if self.collect_wrist_camera:
+            self.left_camera.take_picture()
+            self.right_camera.take_picture()
+        for camera, name in zip(self.static_camera_list, self.static_camera_name):
+            if name in used_static:
+                camera.take_picture()
+
+    def get_rgba_lean(self):
+        cameras, names = self.static_camera_list, self.static_camera_name
+        kept = [(cam, name) for cam, name in zip(cameras, names) if name in used_static]
+        self.static_camera_list = [cam for cam, _ in kept]
+        self.static_camera_name = [name for _, name in kept]
+        try:
+            return fresh_rgba(self)
+        finally:
+            self.static_camera_list, self.static_camera_name = cameras, names
+
+    Base_Task.load_camera = load_camera_lean
+    Camera.update_picture = update_picture_lean
+    Camera.get_rgba = get_rgba_lean
+
+
+def install_fast_control_loop():
+    """Hoist repeated passive-force compensation (_entity_qf) to once per substep."""
+    from envs._base_task import Base_Task
+
+    def _set_arm_joints(robot, target_position, target_velocity, arm_tag):
+        joint_lst = robot.left_arm_joints if arm_tag == "left" else robot.right_arm_joints
+        for j in range(len(joint_lst)):
+            joint = joint_lst[j]
+            joint.set_drive_target(target_position[j])
+            joint.set_drive_velocity_target(target_velocity[j])
+
+    def _set_gripper(robot, gripper_val, real_gripper_val, arm_tag, gripper_eps=0.1):
+        gripper_val = np.clip(gripper_val, 0, 1)
+        if arm_tag == "left":
+            joints = robot.left_gripper
+            robot.left_gripper_val = gripper_val
+            gripper_scale = robot.left_gripper_scale
+        else:
+            joints = robot.right_gripper
+            robot.right_gripper_val = gripper_val
+            gripper_scale = robot.right_gripper_scale
+        if not joints:
+            return
+        if (gripper_val - real_gripper_val > gripper_eps and gripper_eps > 0) or (
+            gripper_val - real_gripper_val < gripper_eps and gripper_eps < 0
+        ):
+            gripper_val = real_gripper_val + gripper_eps
+        real_gripper_val = gripper_scale[0] + gripper_val * (gripper_scale[1] - gripper_scale[0])
+        for joint in joints:
+            real_joint = joint[0]
+            drive_target = real_gripper_val * joint[1] + joint[2]
+            drive_velocity_target = np.clip(drive_target - real_joint.drive_target, -1.0, 1.0) * 0.05
+            real_joint.set_drive_target(drive_target)
+            real_joint.set_drive_velocity_target(drive_velocity_target)
+
+    def take_action_fast(self, action, action_type="qpos"):
+        if self.take_action_cnt == self.step_lim or self.eval_success:
+            return
+        self.take_action_cnt += 1
+        self._update_render()
+
+        actions = np.array([action])
+        left_jointstate = self.robot.get_left_arm_jointState()
+        right_jointstate = self.robot.get_right_arm_jointState()
+        left_arm_dim = len(left_jointstate) - 1
+        right_arm_dim = len(right_jointstate) - 1
+        current_jointstate = np.array(left_jointstate + right_jointstate)
+
+        left_arm_actions, left_gripper_actions = actions[:, :left_arm_dim], actions[:, left_arm_dim]
+        right_arm_actions = actions[:, left_arm_dim + 1 : left_arm_dim + right_arm_dim + 1]
+        right_gripper_actions = actions[:, left_arm_dim + right_arm_dim + 1]
+        left_gripper_path = np.hstack((self.robot.get_left_gripper_val(), left_gripper_actions))
+        right_gripper_path = np.hstack((self.robot.get_right_gripper_val(), right_gripper_actions))
+
+        left_path = np.vstack((current_jointstate[:left_arm_dim], left_arm_actions))
+        right_path = np.vstack(
+            (current_jointstate[left_arm_dim + 1 : left_arm_dim + right_arm_dim + 1], right_arm_actions)
+        )
+
+        topp_left_flag, left_result = True, {}
+        try:
+            _, left_pos, left_vel, _, _ = self.robot.left_mplib_planner.TOPP(left_path, 1 / 250, verbose=True)
+            left_result["position"], left_result["velocity"] = left_pos, left_vel
+            left_n_step = left_result["position"].shape[0]
+        except Exception:
+            topp_left_flag = False
+            left_n_step = 50
+        if left_n_step == 0:
+            topp_left_flag = False
+            left_n_step = 50
+
+        topp_right_flag, right_result = True, {}
+        try:
+            _, right_pos, right_vel, _, _ = self.robot.right_mplib_planner.TOPP(right_path, 1 / 250, verbose=True)
+            right_result["position"], right_result["velocity"] = right_pos, right_vel
+            right_n_step = right_result["position"].shape[0]
+        except Exception:
+            topp_right_flag = False
+            right_n_step = 50
+        if right_n_step == 0:
+            topp_right_flag = False
+            right_n_step = 50
+
+        left_mod_num = left_n_step % len(left_gripper_actions)
+        right_mod_num = right_n_step % len(right_gripper_actions)
+        left_gripper_step = [0] + [
+            left_n_step // len(left_gripper_actions) + (1 if i < left_mod_num else 0)
+            for i in range(len(left_gripper_actions))
+        ]
+        right_gripper_step = [0] + [
+            right_n_step // len(right_gripper_actions) + (1 if i < right_mod_num else 0)
+            for i in range(len(right_gripper_actions))
+        ]
+        left_gripper = np.concatenate([
+            np.linspace(left_gripper_path[i - 1], left_gripper_path[i], left_gripper_step[i] + 1)[1:]
+            for i in range(1, left_gripper_path.shape[0])
+        ])
+        right_gripper = np.concatenate([
+            np.linspace(right_gripper_path[i - 1], right_gripper_path[i], right_gripper_step[i] + 1)[1:]
+            for i in range(1, right_gripper_path.shape[0])
+        ])
+
+        now_left_id, now_right_id = 0, 0
+        while now_left_id < left_n_step or now_right_id < right_n_step:
+            real_gripper_values = None
+            if now_left_id < left_n_step and now_left_id / left_n_step <= now_right_id / right_n_step:
+                if topp_left_flag:
+                    _set_arm_joints(
+                        self.robot, left_result["position"][now_left_id], left_result["velocity"][now_left_id], "left"
+                    )
+                real_gripper_values = self.robot.get_normal_real_gripper_val()
+                _set_gripper(self.robot, left_gripper[now_left_id], real_gripper_values[0], "left")
+                now_left_id += 1
+            if now_right_id < right_n_step and now_right_id / right_n_step <= now_left_id / left_n_step:
+                if topp_right_flag:
+                    _set_arm_joints(
+                        self.robot,
+                        right_result["position"][now_right_id],
+                        right_result["velocity"][now_right_id],
+                        "right",
+                    )
+                if real_gripper_values is None:
+                    real_gripper_values = self.robot.get_normal_real_gripper_val()
+                _set_gripper(self.robot, right_gripper[now_right_id], real_gripper_values[1], "right")
+                now_right_id += 1
+            self.robot._entity_qf(self.robot.left_entity)
+            self.robot._entity_qf(self.robot.right_entity)
+            self.scene.step()
+            self._update_render()
+            if self.check_success():
+                self.eval_success = True
+                self.get_obs()
+                return
+        self._update_render()
+
+    Base_Task.take_action = take_action_fast
+
+
+def install_acyclic_check_arm_function():
+    from envs._base_task import Base_Task
+
+    gripper_checks = ("is_left_gripper_close", "is_right_gripper_close")
+
+    def get_check_arm_function(self):
+        try:
+            value = self.__dict__["_easywam_check_arm_function"]
+        except KeyError:
+            raise AttributeError("check_arm_function") from None
+        return getattr(self, value) if isinstance(value, str) else value
+
+    def set_check_arm_function(self, function):
+        name = getattr(function, "__name__", None)
+        if getattr(function, "__self__", None) is self and name in gripper_checks:
+            self.__dict__["_easywam_check_arm_function"] = name
+        else:
+            self.__dict__["_easywam_check_arm_function"] = function
+
+    Base_Task.check_arm_function = property(get_check_arm_function, set_check_arm_function)
+
+
+def install_eval_optimizations():
+    install_gripper_only_planner()
+    install_shared_engine()
+    install_lean_cameras()
+    install_fast_control_loop()
+    install_acyclic_check_arm_function()
 
 
 def task_args(native, job):
@@ -203,6 +549,33 @@ def run_episode(native, stream, job, env, args):
 def serve_episodes(native, lines):
     packet_context = None
     packet = None
+    connections: dict[str, tuple[socket.socket, object]] = {}
+
+    def get_stream(endpoint: str):
+        cached = connections.get(endpoint)
+        if cached is not None:
+            return cached[1]
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(900)
+            conn.connect(endpoint)
+            stream = conn.makefile("rwb")
+        except BaseException:
+            conn.close()
+            raise
+        connections[endpoint] = (conn, stream)
+        return stream
+
+    def drop_stream(endpoint: str):
+        cached = connections.pop(endpoint, None)
+        if cached is None:
+            return
+        conn, stream = cached
+        try:
+            stream.close()
+        finally:
+            conn.close()
+
     try:
         for line in lines:
             spec = json.loads(line)
@@ -220,19 +593,24 @@ def serve_episodes(native, lines):
                 vars(env).clear()
                 vars(env).update(initial)
                 env.robot = robot
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(900)
-                connection.connect(spec["endpoint"])
-                with connection.makefile("rwb") as stream:
-                    result = run_episode(native, stream, job, env, deepcopy(args))
+            endpoint = spec["endpoint"]
+            try:
+                stream = get_stream(endpoint)
+                result = run_episode(native, stream, job, env, deepcopy(args))
+            except Exception:
+                drop_stream(endpoint)
+                raise
             print(RECORD_MARKER + json.dumps(result), flush=True)
             if spec["last"]:
                 context, packet_context = packet_context, None
                 context.__exit__(None, None, None)
                 packet = None
                 env = None
+                gc.collect()
             print(DONE_MARKER, flush=True)
     finally:
+        for endpoint in list(connections):
+            drop_stream(endpoint)
         if packet_context is not None:
             packet_context.__exit__(None, None, None)
 
@@ -252,6 +630,7 @@ def main():
         for line in sys.stdin:
             prepare_scenes(native, json.loads(line))
         return
+    install_eval_optimizations()
     serve_episodes(native, sys.stdin)
 
 

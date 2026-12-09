@@ -33,8 +33,6 @@ EVALUATION:
   episode_horizon: null
   replan_steps: 4
   num_inference_steps: ${eval_num_inference_steps}
-  text_cfg_scale: 1.0
-  negative_prompt: ""
   sigma_shift: null
   rand_device: cpu
   device: cuda
@@ -59,4 +57,4 @@ MULTIRUN:
   sim_envs_per_gpu: 2
   inference_batch_size: 2
   inference_batch_wait_ms: 3
-  prompt_cache_size: 20
+  prompt_cache_size: 32

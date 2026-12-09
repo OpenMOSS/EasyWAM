@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from experiments.robotwin.robotwin_utils import (
 from experiments.rollout_pool import (
     build_pool_slots,
     evaluation_directory,
+    filter_hydra_overrides,
     resolve_gpu_ids,
     run_eval_preflight,
     run_worker_pools,
@@ -33,18 +35,6 @@ from experiments.rollout_pool import (
 )
 
 WORKER_ENTRY = PROJECT_ROOT / "experiments" / "robotwin" / "eval_robotwin_worker.py"
-
-
-def _is_blocked_override(raw: str) -> bool:
-    key = raw.split("=", 1)[0].lstrip("+~")
-    return key in {
-        "ckpt",
-        "gpu_id",
-        "EVALUATION.output_dir",
-        "EVALUATION.task_name",
-    } or key.startswith(
-        ("MULTIRUN.", "WORKER.", "hydra.")
-    )
 
 
 def episode_packets(jobs):
@@ -98,7 +88,7 @@ def prepare_scene_manifests(cfg, root, directory, specs, simulator_python):
 
 
 @hydra.main(
-    version_base="1.3",
+    version_base=None,
     config_path="../../configs",
     config_name="benchmark/sim_robotwin.yaml",
 )
@@ -167,28 +157,23 @@ def main(cfg: DictConfig) -> None:
         worker_dir.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
         task_choice = HydraConfig.get().runtime.choices.get("task")
-        extra = [
-            value
-            for value in HydraConfig.get().overrides.task
-            if not _is_blocked_override(value)
-        ]
+        extra = filter_hydra_overrides(
+            HydraConfig.get().overrides.task,
+            ("task", "ckpt", "EVALUATION.output_dir", "EVALUATION.task_name"),
+        )
         specs = []
         task_path = worker_dir / "pending_jobs.jsonl"
         write_jsonl(task_path, packets)
 
         for slot in slots:
-            worker_index = slot.worker_index
             gpu_id = slot.gpu_id
             command = [
                 sys.executable,
                 str(WORKER_ENTRY),
                 f"task={task_choice}",
                 f"ckpt={checkpoint}",
-                f"gpu_id={gpu_id}",
                 f"WORKER.task_file={task_path}",
                 f"EVALUATION.output_dir={output_dir}",
-                f"WORKER.worker_index={worker_index}",
-                f"MULTIRUN.workers_per_gpu={workers_per_gpu}",
                 f"MULTIRUN.sim_cpu_threads={'null' if cfg.MULTIRUN.sim_cpu_threads is None else cfg.MULTIRUN.sim_cpu_threads}",
                 f"MULTIRUN.inference_batch_size={batch_size}",
                 f"MULTIRUN.inference_batch_wait_ms={float(cfg.MULTIRUN.inference_batch_wait_ms)}",
@@ -202,7 +187,18 @@ def main(cfg: DictConfig) -> None:
             env.setdefault("TORCH_SHOW_CPP_STACKTRACES", "1")
             specs.append((command, PROJECT_ROOT, env))
         try:
-            run_worker_pools(specs, env_slots=env_slots, task_file=task_path, log_dir=log_dir)
+            def _packet_group(raw: str) -> str:
+                first = json.loads(raw)[0]
+                return f"{first['task_config']}:{first['task_name']}"
+
+            run_worker_pools(
+                specs,
+                env_slots=env_slots,
+                task_file=task_path,
+                log_dir=log_dir,
+                group_fn=_packet_group,
+                use_mps=str(cfg.EVALUATION.get("device") or "cuda") != "cpu",
+            )
         finally:
             summarize_results(output_dir, tasks, selected, episodes)
         if any(read_episode(output_dir, job) is None for job in jobs):

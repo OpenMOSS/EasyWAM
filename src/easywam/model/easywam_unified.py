@@ -142,17 +142,11 @@ class EasyWAMUnified(nn.Module):
             shared=True,
         )
         # Video and action share a scheduler and timestep.
-        self.train_scheduler = self.scheduler
-        self.infer_scheduler = self.scheduler
         self.to(device=self.device, dtype=self.torch_dtype)
 
     @property
     def video_dit(self):
         return self.dit["video_dit"]
-
-    @property
-    def blocks(self):
-        return self.video_dit.blocks
 
     @staticmethod
     def _build_single_chunk_mask(
@@ -624,28 +618,22 @@ class EasyWAMUnified(nn.Module):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
         rand_device: str = "cpu",
         decode_video: bool = True,
-        **kwargs,
     ) -> JointBatchResult:
         if endpoint.enabled(self):
             return endpoint.infer(
                 self,
                 action_only=False,
-                **{k: v for k, v in locals().items() if k not in {"self", "kwargs"}},
-                **kwargs,
+                **{k: v for k, v in locals().items() if k != "self"},
             )
         validate_batch_inputs(input_image, prompt, context, context_mask)
-        del action, negative_prompt, text_cfg_scale, kwargs
         self.eval()
         batch_size = int(input_image.shape[0])
         if proprio is None:
@@ -788,41 +776,32 @@ class EasyWAMUnified(nn.Module):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         decode_video: bool = True,
-        **kwargs,
     ) -> JointInferenceResult:
         input_image = batch_single_tensor(input_image, 3, "input_image")
         proprio = batch_single_state(proprio, history=True)
         context = batch_single_tensor(context, 2, "context")
         context_mask = batch_single_tensor(context_mask, 1, "context_mask")
-        action = batch_single_tensor(action, 2, "action")
         result = self.infer_joint_batch(
             prompt=[prompt] if prompt is not None else None,
             input_image=input_image,
             num_video_frames=num_video_frames,
             action_horizon=action_horizon,
-            action=action,
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,
             rand_device=rand_device,
             decode_video=decode_video,
-            **kwargs,
         )
         result["action"] = result["action"][0]
         if "video" in result:
@@ -863,20 +842,15 @@ class EasyWAMUnified(nn.Module):
         prompt: Optional[str],
         input_image: torch.Tensor,
         num_frames: int,
-        action: Optional[torch.Tensor] = None,
         action_horizon: Optional[int] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
-        action_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
         rand_device: str = "cpu",
     ):
-        del action_cfg_scale
         if action_horizon is None:
             raise ValueError(
                 "`action_horizon` is required for EasyWAM-Unified inference."
@@ -886,12 +860,9 @@ class EasyWAMUnified(nn.Module):
             input_image=input_image,
             num_video_frames=num_frames,
             action_horizon=action_horizon,
-            action=action,
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,

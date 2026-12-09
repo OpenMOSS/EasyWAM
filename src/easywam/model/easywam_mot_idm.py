@@ -312,17 +312,13 @@ class EasyWAMMoTIDM(EasyWAMMoTJoint):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
         rand_device: str = "cpu",
-        test_action_with_infer_action: bool = False,
         decode_video: bool = True,
     ) -> JointBatchResult:
         if endpoint.enabled(self):
@@ -331,7 +327,6 @@ class EasyWAMMoTIDM(EasyWAMMoTJoint):
                 action_only=False,
                 **{k: v for k, v in locals().items() if k != "self"},
             )
-        del action, negative_prompt, text_cfg_scale, test_action_with_infer_action
         self.eval()
 
         validate_batch_inputs(input_image, prompt, context, context_mask)
@@ -507,45 +502,3 @@ class EasyWAMMoTIDM(EasyWAMMoTJoint):
         if decode_video:
             result["video"] = self._decode_latents(latents_video)
         return result
-
-    @torch.inference_mode()
-    def infer_action_batch(
-        self,
-        prompt: Optional[Sequence[str]],
-        input_image: torch.Tensor,
-        action_horizon: int,
-        num_video_frames: int,
-        proprio: Optional[torch.Tensor] = None,
-        context: Optional[torch.Tensor] = None,
-        context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
-        num_inference_steps: int = 20,
-        sigma_shift: Optional[float] = None,
-        seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
-        rand_device: str = "cpu",
-    ) -> ActionBatchResult:
-        if endpoint.enabled(self):
-            return endpoint.infer(
-                self,
-                action_only=True,
-                **{k: v for k, v in locals().items() if k != "self"},
-            )
-        out = self.infer_joint_batch(
-            prompt=prompt,
-            input_image=input_image,
-            num_video_frames=num_video_frames,
-            action_horizon=action_horizon,
-            proprio=proprio,
-            context=context,
-            context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
-            num_inference_steps=num_inference_steps,
-            sigma_shift=sigma_shift,
-            seed=seed,
-            rand_device=rand_device,
-            test_action_with_infer_action=False,
-            decode_video=False,
-        )
-        return {"action": out["action"]}

@@ -29,7 +29,7 @@ def read_result(output, job, fingerprint):
         if (value["fingerprint"] != fingerprint or
                 any(value[key] != job[key] for key in ("track", "task_name", "episode_id", "episode_digest", "seed"))):
             return None
-        if value.get("status") in {"error", "missing_config"}:
+        if value.get("status") == "error":
             return value
         if value.get("status") != "completed" or type(value.get("success")) is not bool:
             return None
@@ -54,8 +54,7 @@ def _aggregate(records):
     completed = [row for row in records if row is not None and row.get("status") == "completed"]
     summary = {"expected_episodes": len(records), "completed_episodes": len(completed),
                "error_episodes": sum(row is not None and row.get("status") == "error" for row in records),
-               "missing_episodes": sum(row is None or row.get("status") == "missing_config" for row in records),
-               "missing_official_configs": sum(row is not None and row.get("status") == "missing_config" for row in records)}
+               "missing_episodes": sum(row is None for row in records)}
     coverage = {}
     for metric in METRICS:
         values = [float(row["success"]) if metric == "success_rate" else row.get(metric) for row in completed]
@@ -84,14 +83,13 @@ def summarize_results(output, jobs, fingerprint):
                  "completed_episodes": sum(row["completed_episodes"] for row in rows),
                  "error_episodes": sum(row["error_episodes"] for row in rows),
                  "missing_episodes": sum(row["missing_episodes"] for row in rows),
-                 "missing_official_configs": sum(row["missing_official_configs"] for row in rows),
                  "complete": all(row["complete"] for row in rows)}
         for metric in METRICS:
             values = [row[metric] for row in rows]
             entry[metric] = sum(values)/len(values) if all(x is not None for x in values) else None
         tracks.append(entry)
     overall = {"complete": bool(tracks) and all(row["complete"] for row in tracks)}
-    for key in ("expected_episodes", "completed_episodes", "error_episodes", "missing_episodes", "missing_official_configs"):
+    for key in ("expected_episodes", "completed_episodes", "error_episodes", "missing_episodes"):
         overall[key] = sum(row[key] for row in tracks)
     for metric in METRICS:
         values = [row[metric] for row in tracks]

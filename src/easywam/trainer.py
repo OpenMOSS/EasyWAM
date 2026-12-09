@@ -604,11 +604,8 @@ class EasyWAMTrainer:
         infer_kwargs = {
             "input_image": input_image,
             "num_frames": num_frames,
-            "action": action,
             "action_horizon": sample["action_horizon"],
             "proprio": proprio,
-            "text_cfg_scale": 1.0,
-            "action_cfg_scale": 1.0,
             "num_inference_steps": self.eval_num_inference_steps,
             "seed": 42,
         }

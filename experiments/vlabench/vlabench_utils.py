@@ -11,8 +11,6 @@ import numpy as np
 
 from experiments.local_policy import MAX_MESSAGE_BYTES, pack, unpack
 
-UPSTREAM_REVISION = "cf588fe60c0c7282174fe979f5913170cfe69017"
-
 
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
@@ -126,7 +124,7 @@ def make_manifest(cfg, jobs, upstream):
                  "startup_timeout_seconds", "episode_timeout_seconds", "request_timeout_seconds"):
         ev.pop(name, None)
     ev["dataset_stats_path"] = None
-    identity = {"contract_version": CONTRACT_VERSION, "upstream": upstream,
+    identity = {"upstream": upstream,
                 "checkpoint_sha256": file_digest(checkpoint), "stats_sha256": file_digest(stats),
                 "seed": int(cfg.seed), "mixed_precision": str(cfg.mixed_precision),
                 "model": OmegaConf.to_container(cfg.model, resolve=True),
@@ -138,7 +136,6 @@ def make_manifest(cfg, jobs, upstream):
             "checkpoint": str(checkpoint), "dataset_stats": str(stats)}
 
 
-CONTRACT_VERSION = 2
 CAMERA_INDICES = (2, 3, 0)
 CAMERA_SIZES = ((256, 320), (128, 160), (128, 160))
 FIXED_TRACKS = (
@@ -257,9 +254,6 @@ def image_tensor(cameras):
     return (canvas * 2. - 1.).unsqueeze(0)
 
 
-PROTOCOL_VERSION = 2
-
-
 class PolicyClient:
     def __init__(self, url: str, *, timeout: float = 300):
         from websockets.sync.client import connect
@@ -269,13 +263,6 @@ class PolicyClient:
             raise ValueError("timeout must be positive")
         self.connection = connect(url, open_timeout=self.timeout, close_timeout=5,
                                   max_size=MAX_MESSAGE_BYTES, compression=None)
-        try:
-            hello = unpack(self.connection.recv(timeout=self.timeout))
-            if hello.get("protocol") != PROTOCOL_VERSION:
-                raise ValueError("Incompatible EasyWAM policy protocol")
-        except BaseException:
-            self.connection.close()
-            raise
         self._lock = threading.Lock()
 
     def call(self, command: str, payload=None):
@@ -307,7 +294,6 @@ def create_server(session_factory, *, host="127.0.0.1", port=8000):
     def handler(connection):
         session = session_factory()
         try:
-            connection.send(pack({"protocol": PROTOCOL_VERSION}))
             for raw in connection:
                 try:
                     request = unpack(raw)

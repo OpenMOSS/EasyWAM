@@ -20,13 +20,14 @@ from experiments.rollout_pool import (
     build_pool_slots,
     configure_egl_worker_env,
     evaluation_directory,
+    filter_hydra_overrides,
     resolve_gpu_ids,
     run_eval_preflight,
     run_worker_pools,
 )
 from experiments.robocasa.result_utils import summarize_results, task_result_path
 from experiments.robocasa.robocasa_utils import (
-    CONSTRUCTOR_SEED, EPISODES_PER_TASK, NATIVE_ENVS, PROTOCOL_VERSION,
+    CONSTRUCTOR_SEED, EPISODES_PER_TASK, NATIVE_ENVS,
     ROLLOUT_LABEL_BASE, SCENE_SPLIT, TASKS, TASKS_BY_NAME,
 )
 from experiments.result_io import (
@@ -44,17 +45,6 @@ def create_task_file(path: Path, jobs: list[tuple[str, str]]) -> Path:
         csv.writer(handle).writerows(jobs)
     print(f"Task list created: {path} ({len(jobs)} tasks)")
     return path
-
-
-def _is_blocked_override(raw: str) -> bool:
-    key = raw.split("=", 1)[0].lstrip("+~")
-    return key in {
-        "task",
-        "ckpt",
-        "gpu_id",
-        "EVALUATION.output_dir",
-        "EVALUATION.task_name",
-    } or key.startswith(("MULTIRUN.", "WORKER.", "hydra."))
 
 
 def run_evaluation(
@@ -115,27 +105,22 @@ def run_evaluation(
     shared_task_path = worker_dir / "pending_groups.jsonl"
     write_jsonl(shared_task_path, pending)
 
-    extra = [
-        value
-        for value in HydraConfig.get().overrides.task
-        if not _is_blocked_override(value)
-    ]
+    extra = filter_hydra_overrides(
+        HydraConfig.get().overrides.task,
+        ("task", "ckpt", "EVALUATION.output_dir", "EVALUATION.task_name"),
+    )
 
     specs = []
     try:
         for slot in slots:
-            worker_index = slot.worker_index
             gpu_id = slot.gpu_id
             command = [
                 sys.executable,
                 str(WORKER_ENTRY),
                 f"task={task_choice}",
                 f"ckpt={cfg.ckpt}",
-                f"gpu_id={gpu_id}",
                 f"EVALUATION.output_dir={output_dir}",
                 f"WORKER.task_file={shared_task_path}",
-                f"WORKER.worker_index={worker_index}",
-                f"MULTIRUN.workers_per_gpu={workers_per_gpu}",
                 f"MULTIRUN.inference_batch_size={batch_size}",
                 f"MULTIRUN.inference_batch_wait_ms={float(cfg.MULTIRUN.inference_batch_wait_ms)}",
                 f"MULTIRUN.prompt_cache_size={int(cfg.MULTIRUN.prompt_cache_size)}",
@@ -147,8 +132,12 @@ def run_evaluation(
             env.setdefault("PYTHONUNBUFFERED", "1")
             specs.append((command, PROJECT_ROOT, env))
         run_worker_pools(
-            specs, env_slots=env_slots, task_file=shared_task_path, log_dir=log_dir,
+            specs,
+            env_slots=env_slots,
+            task_file=shared_task_path,
+            log_dir=log_dir,
             configure_render=configure_egl_worker_env,
+            use_mps=str(cfg.EVALUATION.get("device") or "cuda") != "cpu",
         )
     finally:
         summarize()
@@ -158,7 +147,7 @@ def run_evaluation(
 
 
 @hydra.main(
-    version_base="1.3",
+    version_base=None,
     config_path="../../configs",
     config_name="benchmark/sim_robocasa.yaml",
 )
@@ -198,7 +187,7 @@ def main(cfg: DictConfig) -> None:
         for task_set, task_name in jobs:
             episodes = list(episode_jobs(
                 {"task_set": task_set, "task_name": task_name, "split": SCENE_SPLIT},
-                count, TASKS_BY_NAME[task_name].horizon, PROTOCOL_VERSION,
+                count, TASKS_BY_NAME[task_name].horizon, "robocasa365",
             ))
             for job in episodes:
                 index = job["episode_id"]

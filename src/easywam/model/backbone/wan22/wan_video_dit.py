@@ -17,7 +17,7 @@ from ...component.attention import (
     run_attention,
 )
 
-from easywam.model.helpers.rope import apply_prepared_rope, prepare_rope, rope_apply
+from easywam.model.helpers.rope import apply_prepared_rope, prepare_rope
 from easywam.model.helpers.static_cache import cache_static_method
 from easywam.utils.logging_config import get_logger
 
@@ -54,59 +54,6 @@ def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0):
     freqs = torch.outer(torch.arange(end, device=freqs.device), freqs)
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)  # complex64
     return freqs_cis
-
-
-def create_group_causal_attn_mask(
-    num_temporal_groups: int,
-    num_query_per_group: int,
-    num_key_per_group: int,
-    mode: str = "causal",
-) -> torch.Tensor:
-    assert mode in [
-        "causal",
-        "group_diagonal",
-    ], f"Mode {mode} must be 'causal' or 'group_diagonal'"
-
-    total_num_query_tokens = num_temporal_groups * num_query_per_group
-    total_num_key_tokens = num_temporal_groups * num_key_per_group
-
-    query_time_indices = torch.arange(num_temporal_groups).repeat_interleave(
-        num_query_per_group
-    )
-    key_time_indices = torch.arange(num_temporal_groups).repeat_interleave(
-        num_key_per_group
-    )
-
-    query_time_indices = query_time_indices.unsqueeze(1)
-    key_time_indices = key_time_indices.unsqueeze(0)
-
-    if mode == "causal":
-        attn_mask = query_time_indices >= key_time_indices
-    else:
-        attn_mask = query_time_indices == key_time_indices
-
-    assert attn_mask.shape == (
-        total_num_query_tokens,
-        total_num_key_tokens,
-    ), "Attention mask shape mismatch"
-    return attn_mask
-
-
-class WanAttentionModule(nn.Module):
-    def __init__(self, num_heads, attention_backend: str = "sdpa"):
-        super().__init__()
-        self.num_heads = num_heads
-        self.attention_backend = require_attention_backend(attention_backend)
-
-    def forward(self, q, k, v, ctx_mask=None):
-        return run_attention(
-            q=q,
-            k=k,
-            v=v,
-            num_heads=self.num_heads,
-            attention_mask=ctx_mask,
-            backend=self.attention_backend,
-        )
 
 
 class WanSelfAttention(nn.Module):
@@ -289,26 +236,6 @@ class WanDiTBlock(nn.Module):
         return x
 
 
-class WanMLP(torch.nn.Module):
-    def __init__(self, in_dim, out_dim, has_pos_emb=False):
-        super().__init__()
-        self.proj = torch.nn.Sequential(
-            nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, in_dim),
-            nn.GELU(),
-            nn.Linear(in_dim, out_dim),
-            nn.LayerNorm(out_dim),
-        )
-        self.has_pos_emb = has_pos_emb
-        if has_pos_emb:
-            self.emb_pos = torch.nn.Parameter(torch.zeros((1, 514, 1280)))
-
-    def forward(self, x):
-        if self.has_pos_emb:
-            x = x + self.emb_pos.to(dtype=x.dtype, device=x.device)
-        return self.proj(x)
-
-
 class WanHead(nn.Module):
     def __init__(
         self, dim: int, out_dim: int, patch_size: Tuple[int, int, int], eps: float
@@ -351,10 +278,6 @@ class WanVideoDiT(torch.nn.Module):
         attn_head_dim: int,
         num_layers: int,
         has_image_input: bool,
-        has_image_pos_emb: bool = False,
-        has_ref_conv: bool = False,
-        add_control_adapter: bool = False,
-        in_dim_control_adapter: int = 24,
         seperated_timestep: bool = False,
         require_vae_embedding: bool = False,
         require_clip_embedding: bool = False,
@@ -425,11 +348,6 @@ class WanVideoDiT(torch.nn.Module):
         self.head = WanHead(hidden_dim, out_dim, patch_size, eps)
         self.freqs = precompute_freqs_cis_3d(attn_head_dim)
         self.freqs_aux = precompute_freqs_cis(attn_head_dim, end=4096)
-        if has_ref_conv:
-            self.ref_conv = nn.Conv2d(16, hidden_dim, kernel_size=(2, 2), stride=(2, 2))
-        self.has_image_pos_emb = has_image_pos_emb
-        self.has_ref_conv = has_ref_conv
-        self.control_adapter = None
 
         self.use_gradient_checkpointing = use_gradient_checkpointing
         if self.use_gradient_checkpointing:
@@ -447,20 +365,8 @@ class WanVideoDiT(torch.nn.Module):
             block.cross_attn.project_kv(projected_context) for block in self.blocks
         )
 
-    def patchify(
-        self,
-        x: torch.Tensor,
-        control_camera_latents_input: Optional[torch.Tensor] = None,
-    ):
-        x = self.patch_embedding(x)
-        if (
-            self.control_adapter is not None
-            and control_camera_latents_input is not None
-        ):
-            y_camera = self.control_adapter(control_camera_latents_input)
-            x = [u + v for u, v in zip(x, y_camera)]
-            x = x[0].unsqueeze(0)
-        return x
+    def patchify(self, x: torch.Tensor):
+        return self.patch_embedding(x)
 
     def unpatchify(self, x: torch.Tensor, grid_size: torch.Tensor):
         return rearrange(
@@ -527,55 +433,6 @@ class WanVideoDiT(torch.nn.Module):
             ), "During training, timestep length must match batch_size."
             timestep = timestep.expand(batch_size)
         return x, timestep, context_mask
-
-    @cache_static_method("video_attention_mask_mode")
-    def build_video_to_video_mask(
-        self,
-        video_seq_len: int,
-        video_tokens_per_frame: int,
-        device: torch.device,
-    ) -> torch.Tensor:
-        if video_seq_len <= 0:
-            raise ValueError(f"`video_seq_len` must be positive, got {video_seq_len}")
-        if video_tokens_per_frame <= 0:
-            raise ValueError(
-                f"`video_tokens_per_frame` must be positive, got {video_tokens_per_frame}"
-            )
-
-        if self.video_attention_mask_mode == "bidirectional":
-            return torch.ones(
-                (video_seq_len, video_seq_len), dtype=torch.bool, device=device
-            )
-
-        if self.video_attention_mask_mode == "per_frame_causal":
-            if video_seq_len % video_tokens_per_frame != 0:
-                raise ValueError(
-                    "`video_seq_len` must be divisible by `video_tokens_per_frame` in `per_frame_causal` mode, "
-                    f"got {video_seq_len} and {video_tokens_per_frame}"
-                )
-            num_video_frames = video_seq_len // video_tokens_per_frame
-            frame_causal = torch.tril(
-                torch.ones(
-                    (num_video_frames, num_video_frames),
-                    dtype=torch.bool,
-                    device=device,
-                )
-            )
-            return frame_causal.repeat_interleave(
-                video_tokens_per_frame, dim=0
-            ).repeat_interleave(video_tokens_per_frame, dim=1)
-
-        if self.video_attention_mask_mode == "first_frame_causal":
-            video_mask = torch.ones(
-                (video_seq_len, video_seq_len), dtype=torch.bool, device=device
-            )
-            first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
-            video_mask[:first_frame_tokens, first_frame_tokens:] = False
-            return video_mask
-
-        raise ValueError(
-            f"Unsupported video attention mask mode: {self.video_attention_mask_mode}"
-        )
 
     @cache_static_method("video_attention_mask_mode")
     def build_structured_video_attention_mask(
@@ -647,7 +504,6 @@ class WanVideoDiT(torch.nn.Module):
         context: torch.Tensor,
         context_mask: Optional[torch.Tensor] = None,
         fuse_vae_embedding_in_latents: bool = False,
-        control_camera_latents_input: Optional[torch.Tensor] = None,
         context_is_projected: bool = False,
         cross_kv_cache: Optional[tuple[tuple[torch.Tensor, torch.Tensor], ...]] = None,
         freqs_override: Optional[torch.Tensor] = None,
@@ -692,7 +548,7 @@ class WanVideoDiT(torch.nn.Module):
             raise NotImplementedError(
                 "Only support seperated_timestep with fuse_vae_embedding_in_latents for now."
             )
-        x = self.patchify(x, control_camera_latents_input=control_camera_latents_input)
+        x = self.patchify(x)
         f, h, w = x.shape[2:]
 
         context = context if context_is_projected else self.project_context(context)
@@ -964,93 +820,3 @@ class WanVideoDiT(torch.nn.Module):
             "freqs": torch.cat([first["freqs"], second["freqs"]], dim=0),
             "t_mod": torch.cat([first["t_mod"], second["t_mod"]], dim=1),
         }
-
-
-def wan_video_dit_from_diffusers(state_dict):
-    rename_dict = {
-        "blocks.0.attn1.norm_k.weight": "blocks.0.self_attn.norm_k.weight",
-        "blocks.0.attn1.norm_q.weight": "blocks.0.self_attn.norm_q.weight",
-        "blocks.0.attn1.to_k.bias": "blocks.0.self_attn.k.bias",
-        "blocks.0.attn1.to_k.weight": "blocks.0.self_attn.k.weight",
-        "blocks.0.attn1.to_out.0.bias": "blocks.0.self_attn.o.bias",
-        "blocks.0.attn1.to_out.0.weight": "blocks.0.self_attn.o.weight",
-        "blocks.0.attn1.to_q.bias": "blocks.0.self_attn.q.bias",
-        "blocks.0.attn1.to_q.weight": "blocks.0.self_attn.q.weight",
-        "blocks.0.attn1.to_v.bias": "blocks.0.self_attn.v.bias",
-        "blocks.0.attn1.to_v.weight": "blocks.0.self_attn.v.weight",
-        "blocks.0.attn2.norm_k.weight": "blocks.0.cross_attn.norm_k.weight",
-        "blocks.0.attn2.norm_q.weight": "blocks.0.cross_attn.norm_q.weight",
-        "blocks.0.attn2.to_k.bias": "blocks.0.cross_attn.k.bias",
-        "blocks.0.attn2.to_k.weight": "blocks.0.cross_attn.k.weight",
-        "blocks.0.attn2.to_out.0.bias": "blocks.0.cross_attn.o.bias",
-        "blocks.0.attn2.to_out.0.weight": "blocks.0.cross_attn.o.weight",
-        "blocks.0.attn2.to_q.bias": "blocks.0.cross_attn.q.bias",
-        "blocks.0.attn2.to_q.weight": "blocks.0.cross_attn.q.weight",
-        "blocks.0.attn2.to_v.bias": "blocks.0.cross_attn.v.bias",
-        "blocks.0.attn2.to_v.weight": "blocks.0.cross_attn.v.weight",
-        "blocks.0.attn2.add_k_proj.bias": "blocks.0.cross_attn.k_img.bias",
-        "blocks.0.attn2.add_k_proj.weight": "blocks.0.cross_attn.k_img.weight",
-        "blocks.0.attn2.add_v_proj.bias": "blocks.0.cross_attn.v_img.bias",
-        "blocks.0.attn2.add_v_proj.weight": "blocks.0.cross_attn.v_img.weight",
-        "blocks.0.attn2.norm_added_k.weight": "blocks.0.cross_attn.norm_k_img.weight",
-        "blocks.0.ffn.net.0.proj.bias": "blocks.0.ffn.0.bias",
-        "blocks.0.ffn.net.0.proj.weight": "blocks.0.ffn.0.weight",
-        "blocks.0.ffn.net.2.bias": "blocks.0.ffn.2.bias",
-        "blocks.0.ffn.net.2.weight": "blocks.0.ffn.2.weight",
-        "blocks.0.norm2.bias": "blocks.0.norm3.bias",
-        "blocks.0.norm2.weight": "blocks.0.norm3.weight",
-        "blocks.0.scale_shift_table": "blocks.0.modulation",
-        "condition_embedder.text_embedder.linear_1.bias": "text_embedding.0.bias",
-        "condition_embedder.text_embedder.linear_1.weight": "text_embedding.0.weight",
-        "condition_embedder.text_embedder.linear_2.bias": "text_embedding.2.bias",
-        "condition_embedder.text_embedder.linear_2.weight": "text_embedding.2.weight",
-        "condition_embedder.time_embedder.linear_1.bias": "time_embedding.0.bias",
-        "condition_embedder.time_embedder.linear_1.weight": "time_embedding.0.weight",
-        "condition_embedder.time_embedder.linear_2.bias": "time_embedding.2.bias",
-        "condition_embedder.time_embedder.linear_2.weight": "time_embedding.2.weight",
-        "condition_embedder.time_proj.bias": "time_projection.1.bias",
-        "condition_embedder.time_proj.weight": "time_projection.1.weight",
-        "condition_embedder.image_embedder.ff.net.0.proj.bias": "img_emb.proj.1.bias",
-        "condition_embedder.image_embedder.ff.net.0.proj.weight": "img_emb.proj.1.weight",
-        "condition_embedder.image_embedder.ff.net.2.bias": "img_emb.proj.3.bias",
-        "condition_embedder.image_embedder.ff.net.2.weight": "img_emb.proj.3.weight",
-        "condition_embedder.image_embedder.norm1.bias": "img_emb.proj.0.bias",
-        "condition_embedder.image_embedder.norm1.weight": "img_emb.proj.0.weight",
-        "condition_embedder.image_embedder.norm2.bias": "img_emb.proj.4.bias",
-        "condition_embedder.image_embedder.norm2.weight": "img_emb.proj.4.weight",
-        "patch_embedding.bias": "patch_embedding.bias",
-        "patch_embedding.weight": "patch_embedding.weight",
-        "scale_shift_table": "head.modulation",
-        "proj_out.bias": "head.head.bias",
-        "proj_out.weight": "head.head.weight",
-    }
-    converted = {}
-    for name, value in state_dict.items():
-        if name in rename_dict:
-            converted[rename_dict[name]] = value
-        else:
-            probe_name = ".".join(name.split(".")[:1] + ["0"] + name.split(".")[2:])
-            if probe_name in rename_dict:
-                mapped = rename_dict[probe_name]
-                mapped = ".".join(
-                    mapped.split(".")[:1] + [name.split(".")[1]] + mapped.split(".")[2:]
-                )
-                converted[mapped] = value
-    return converted
-
-
-def wan_video_dit_state_dict_converter(state_dict):
-    converted = {}
-    for name, value in state_dict.items():
-        if name.startswith("vace"):
-            continue
-        if name.split(".")[0] in [
-            "pose_patch_embedding",
-            "face_adapter",
-            "face_encoder",
-            "motion_encoder",
-        ]:
-            continue
-        key = name[6:] if name.startswith("model.") else name
-        converted[key] = value
-    return converted

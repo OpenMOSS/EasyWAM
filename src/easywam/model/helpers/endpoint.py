@@ -393,15 +393,9 @@ def infer(
     sigma_shift=None,
     action_only=False,
     decode_video=True,
-    text_cfg_scale=1.0,
-    negative_prompt=None,
     **kwargs,
 ):
     validate_batch_inputs(input_image, prompt, context, context_mask)
-    if text_cfg_scale != 1.0 or negative_prompt not in (None, ""):
-        raise ValueError(
-            "Endpoint policies currently support text_cfg_scale=1 without negative_prompt"
-        )
     if action_horizon is None or action_horizon <= 0:
         raise ValueError("Positive action_horizon is required")
     model.eval()

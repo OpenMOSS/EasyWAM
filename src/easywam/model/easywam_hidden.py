@@ -141,8 +141,6 @@ class EasyWAMHidden(nn.Module):
             num_train_timesteps=action_num_train_timesteps,
             shift=action_infer_shift,
         )
-        self.train_scheduler = self.train_video_scheduler
-        self.infer_scheduler = self.infer_video_scheduler
         self.to(device=self.device, dtype=self.torch_dtype)
 
     @property
@@ -473,8 +471,6 @@ class EasyWAMHidden(nn.Module):
                 infer_shift=video_infer_shift,
             )
         )
-        model.train_scheduler = model.train_video_scheduler
-        model.infer_scheduler = model.infer_video_scheduler
         model.model_paths = {
             "video_dit": components.dit_path,
             "vae": components.vae_path,
@@ -834,22 +830,17 @@ class EasyWAMHidden(nn.Module):
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
         num_video_frames: int = 5,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
         rand_device: str = "cpu",
-        **kwargs,
     ) -> ActionBatchResult:
         if endpoint.enabled(self):
             return endpoint.infer(
                 self,
                 action_only=True,
-                **{k: v for k, v in locals().items() if k not in {"self", "kwargs"}},
-                **kwargs,
+                **{k: v for k, v in locals().items() if k != "self"},
             )
-        del negative_prompt, text_cfg_scale, kwargs
         self.eval()
         inputs = self._prepare_inference_inputs(
             prompt=prompt,
@@ -931,26 +922,20 @@ class EasyWAMHidden(nn.Module):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[Union[int, Sequence[Optional[int]]]] = None,
         rand_device: str = "cpu",
-        **kwargs,
     ) -> JointBatchResult:
         if endpoint.enabled(self):
             return endpoint.infer(
                 self,
                 action_only=False,
-                **{k: v for k, v in locals().items() if k not in {"self", "kwargs"}},
-                **kwargs,
+                **{k: v for k, v in locals().items() if k != "self"},
             )
-        del action, negative_prompt, text_cfg_scale, kwargs
         self.eval()
         inputs = self._prepare_inference_inputs(
             prompt=prompt,
@@ -1057,13 +1042,10 @@ class EasyWAMHidden(nn.Module):
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
         num_video_frames: int = 5,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
         rand_device: str = "cpu",
-        **kwargs,
     ) -> ActionInferenceResult:
         input_image = batch_single_tensor(input_image, 3, "input_image")
         proprio = batch_single_state(proprio, history=True)
@@ -1077,13 +1059,10 @@ class EasyWAMHidden(nn.Module):
             context=context,
             context_mask=context_mask,
             num_video_frames=num_video_frames,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,
             rand_device=rand_device,
-            **kwargs,
         )
         return {"action": result["action"][0]}
 
@@ -1094,39 +1073,30 @@ class EasyWAMHidden(nn.Module):
         input_image: torch.Tensor,
         num_video_frames: int,
         action_horizon: int,
-        action: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
         rand_device: str = "cpu",
-        **kwargs,
     ) -> JointInferenceResult:
         input_image = batch_single_tensor(input_image, 3, "input_image")
         proprio = batch_single_state(proprio, history=True)
         context = batch_single_tensor(context, 2, "context")
         context_mask = batch_single_tensor(context_mask, 1, "context_mask")
-        action = batch_single_tensor(action, 2, "action")
         result = self.infer_joint_batch(
             prompt=[prompt] if prompt is not None else None,
             input_image=input_image,
             num_video_frames=num_video_frames,
             action_horizon=action_horizon,
-            action=action,
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,
             rand_device=rand_device,
-            **kwargs,
         )
         result["action"] = result["action"][0]
         if "video" in result:
@@ -1139,20 +1109,15 @@ class EasyWAMHidden(nn.Module):
         prompt: Optional[str],
         input_image: torch.Tensor,
         num_frames: int,
-        action: Optional[torch.Tensor] = None,
         action_horizon: Optional[int] = None,
         proprio: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
         context_mask: Optional[torch.Tensor] = None,
-        negative_prompt: Optional[str] = None,
-        text_cfg_scale: float = 1.0,
-        action_cfg_scale: float = 1.0,
         num_inference_steps: int = 20,
         sigma_shift: Optional[float] = None,
         seed: Optional[int] = None,
         rand_device: str = "cpu",
     ) -> JointInferenceResult:
-        del action_cfg_scale
         if action_horizon is None:
             raise ValueError(
                 "`action_horizon` is required for EasyWAM-Hidden inference."
@@ -1162,12 +1127,9 @@ class EasyWAMHidden(nn.Module):
             input_image=input_image,
             num_video_frames=num_frames,
             action_horizon=action_horizon,
-            action=action,
             proprio=proprio,
             context=context,
             context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
             num_inference_steps=num_inference_steps,
             sigma_shift=sigma_shift,
             seed=seed,

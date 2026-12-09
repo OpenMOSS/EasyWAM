@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 
-from experiments.result_io import NumpyEncoder, write_json_atomic as _write_json
+from experiments.result_io import write_json_atomic as _write_json
 from experiments.libero_pro.libero_pro_utils import (  # noqa: E402
     BASE_SUITES,
     PERTURBATION_SUFFIXES,
@@ -23,16 +23,6 @@ def result_path(output_dir: Path, task: TaskSpec) -> Path:
     return (
         output_dir
         / "results"
-        / task.base_suite
-        / task.perturbation
-        / f"task_{task.task_id:02d}.json"
-    )
-
-
-def error_path(output_dir: Path, task: TaskSpec) -> Path:
-    return (
-        output_dir
-        / "errors"
         / task.base_suite
         / task.perturbation
         / f"task_{task.task_id:02d}.json"
@@ -64,15 +54,10 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.load(handle)
 
 
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    _write_json(path, payload, indent=4, cls=NumpyEncoder)
-
-
 def _aggregate(
     group_type: str,
     tasks: Iterable[TaskSpec],
     results: dict[tuple[str, int], dict[str, Any]],
-    errors: set[tuple[str, int]],
     key_fn: Callable[[TaskSpec], tuple[str, ...]],
 ) -> list[dict[str, Any]]:
     grouped: dict[tuple[str, ...], list[TaskSpec]] = defaultdict(list)
@@ -98,9 +83,6 @@ def _aggregate(
             "selected_tasks": len(selected),
             "completed_tasks": completed,
             "missing_tasks": len(selected) - completed,
-            "infrastructure_errors": sum(
-                (task.suite, task.task_id) in errors for task in selected
-            ),
             "coverage_percent": completed / len(selected) * 100.0,
             "successes": successes,
             "total_episodes": episodes,
@@ -127,20 +109,15 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"LIBERO-Pro task manifest is missing: {manifest_path}")
     tasks = read_task_jsonl(manifest_path)
     results: dict[tuple[str, int], dict[str, Any]] = {}
-    errors: set[tuple[str, int]] = set()
     task_rows: list[dict[str, Any]] = []
     for task in tasks:
         key = (task.suite, task.task_id)
         result_file = result_path(output_dir, task)
-        error_file = error_path(output_dir, task)
         result = None
         if is_valid_result(result_file, task):
             result = _read_json(result_file)
             results[key] = result
             status = "completed"
-        elif error_file.is_file():
-            errors.add(key)
-            status = "infrastructure_error"
         else:
             status = "missing"
         rate = (
@@ -165,7 +142,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
                     "" if result is None else result.get("task_description", "")
                 ),
                 "result_path": "" if result is None else str(result_file),
-                "error_path": str(error_file) if key in errors else "",
             }
         )
 
@@ -173,7 +149,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "suite_perturbation",
         tasks,
         results,
-        errors,
         lambda task: (task.base_suite, task.perturbation),
     )
     summary_rows = matrix_rows
@@ -217,7 +192,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
         "selected_tasks": len(tasks),
         "completed_tasks": len(results),
         "missing_tasks": len(tasks) - len(results),
-        "infrastructure_errors": len(errors),
         "leaderboard_complete": leaderboard_complete,
         "dimension_macro_averages": dimension_macro_averages,
         "groups": summary_rows,
@@ -244,7 +218,6 @@ def summarize_results(output_dir: str | Path) -> dict[str, Any]:
 
     print("\n=== LIBERO-Pro Summary ===")
     print(f"Coverage: {len(results)}/{len(tasks)} tasks")
-    print(f"Infrastructure errors: {len(errors)}")
     print(f"Summary JSON: {output_dir / 'summary.json'}")
     print(f"Leaderboard CSV: {output_dir / 'leaderboard.csv'}")
     return summary_payload

@@ -152,13 +152,115 @@ def run_episode(policy, task_name, episode_config, *, seed=42, horizon=None,
         env.close()
 
 
+DONE_MARKER = "EASYWAM_VLABENCH_DONE "
+
+
+def _execute_job(job, result_path: Path, *, policy, fingerprint: str, horizon, video_mode: str, env_factory=None):
+    from experiments.vlabench.result_utils import write_json_atomic
+
+    started = time.monotonic()
+    # Stream to a temporary video instead of retaining a full rollout in RAM.
+    writer = None
+    video_path = result_path.with_suffix(".mp4")
+    temporary_video = video_path.with_name(video_path.stem + ".partial.mp4")
+    try:
+        if video_mode != "none":
+            import imageio.v2 as imageio
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            writer = imageio.get_writer(str(temporary_video), fps=10, macro_block_size=1)
+
+        def capture(rgb):
+            writer.append_data(np.vstack((np.hstack(rgb[:2]), np.hstack(rgb[2:4]))))
+
+        result = run_episode(
+            policy,
+            job["task_name"],
+            job["episode_config"],
+            seed=job["seed"],
+            horizon=horizon,
+            env_factory=env_factory,
+            capture_frame=capture if writer else None,
+        )
+        if writer:
+            writer.close()
+            writer = None
+            if video_mode == "all" or not result["success"]:
+                os.replace(temporary_video, video_path)
+        write_json_atomic(
+            result_path,
+            {
+                **{k: v for k, v in job.items() if k != "episode_config"},
+                **result,
+                "status": "completed",
+                "fingerprint": fingerprint,
+                "duration_seconds": time.monotonic() - started,
+            },
+        )
+    finally:
+        if writer:
+            writer.close()
+        temporary_video.unlink(missing_ok=True)
+
+
+def serve_jobs(lines, *, request_timeout: float, gripper_threshold: float, gripper_width: float,
+               horizon, video_mode: str, env_factory=None, policy_factory=None):
+    if env_factory is None:
+        from VLABench.envs import load_env
+        import VLABench.tasks  # noqa: F401
+        import VLABench.robots  # noqa: F401
+        env_factory = load_env
+    if policy_factory is None:
+        policy_factory = lambda url: EasyWAMVLABenchPolicy(
+            url, timeout=request_timeout,
+            gripper_threshold=gripper_threshold,
+            gripper_width=gripper_width,
+        )
+    policies: dict[str, EasyWAMVLABenchPolicy] = {}
+    try:
+        for raw in lines:
+            if not raw.strip():
+                continue
+            spec = json.loads(raw)
+            url = spec["server"]
+            policy = policies.get(url)
+            if policy is None:
+                policy = policy_factory(url)
+                policies[url] = policy
+            try:
+                job = json.loads(Path(spec["job"]).read_text(encoding="utf-8"))
+                _execute_job(
+                    job,
+                    Path(spec["result"]),
+                    policy=policy,
+                    fingerprint=spec["fingerprint"],
+                    horizon=horizon,
+                    video_mode=video_mode,
+                    env_factory=env_factory,
+                )
+            except Exception as error:
+                failed = policies.pop(url, None)
+                if failed is not None:
+                    try:
+                        failed.close()
+                    except Exception:
+                        pass
+                print(
+                    "\n" + DONE_MARKER + json.dumps({"ok": False, "error": f"{type(error).__name__}: {error}"}),
+                    flush=True,
+                )
+            else:
+                print("\n" + DONE_MARKER + json.dumps({"ok": True}), flush=True)
+    finally:
+        for policy in policies.values():
+            try:
+                policy.close()
+            except Exception:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--job", required=True, type=Path)
-    parser.add_argument("--result", required=True, type=Path)
-    parser.add_argument("--server", required=True)
-    parser.add_argument("--fingerprint", required=True)
     parser.add_argument("--request-timeout", type=float, default=300)
     parser.add_argument("--horizon", type=int)
     parser.add_argument("--gripper-threshold", type=float, default=.5)
@@ -169,42 +271,14 @@ def main():
     os.environ.setdefault("MUJOCO_GL", "osmesa")
     os.environ["VLABENCH_ROOT"] = str(args.root.resolve() / "VLABench")
 
-    from experiments.vlabench.result_utils import write_json_atomic
-
-    job = json.loads(args.job.read_text())
-    policy = EasyWAMVLABenchPolicy(args.server, timeout=args.request_timeout,
-                                  gripper_threshold=args.gripper_threshold,
-                                  gripper_width=args.gripper_width)
-    started = time.monotonic()
-    # Stream to a temporary video instead of retaining a full rollout in RAM.
-    writer = None
-    video_path = args.result.with_suffix(".mp4")
-    temporary_video = video_path.with_name(video_path.stem + ".partial.mp4")
-    try:
-        if args.video_mode != "none":
-            import imageio.v2 as imageio
-            args.result.parent.mkdir(parents=True, exist_ok=True)
-            writer = imageio.get_writer(str(temporary_video), fps=10, macro_block_size=1)
-
-        def capture(rgb):
-            import numpy as np
-            writer.append_data(np.vstack((np.hstack(rgb[:2]), np.hstack(rgb[2:4]))))
-
-        result = run_episode(policy, job["task_name"], job["episode_config"],
-                             seed=job["seed"], horizon=args.horizon, capture_frame=capture if writer else None)
-        if writer:
-            writer.close()
-            writer = None
-            if args.video_mode == "all" or not result["success"]:
-                os.replace(temporary_video, video_path)
-        write_json_atomic(args.result, {**{k: v for k, v in job.items() if k != "episode_config"},
-                                        **result, "status": "completed", "fingerprint": args.fingerprint,
-                                        "duration_seconds": time.monotonic()-started})
-    finally:
-        if writer:
-            writer.close()
-        temporary_video.unlink(missing_ok=True)
-        policy.close()
+    serve_jobs(
+        sys.stdin,
+        request_timeout=args.request_timeout,
+        gripper_threshold=args.gripper_threshold,
+        gripper_width=args.gripper_width,
+        horizon=args.horizon,
+        video_mode=args.video_mode,
+    )
 
 
 if __name__ == "__main__":

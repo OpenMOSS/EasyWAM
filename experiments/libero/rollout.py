@@ -1,20 +1,20 @@
 """Shared rollout implementation for LIBERO, LIBERO-Plus, and LIBERO-Pro."""
 
-import inspect
+import json
 import logging
 import math
 import os
 import sys
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
-from accelerate import PartialState
-from hydra.utils import instantiate
 from omegaconf import DictConfig
 from PIL import Image
 from tqdm import tqdm
@@ -27,12 +27,20 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from experiments.image_utils import center_crop_resize as _center_crop_resize
+from experiments.local_policy import PolicyConnectionPool, RemotePolicy, serve_local_policy
+from experiments.policy_utils import (
+    denormalize_action,
+    load_eval_model,
+    load_eval_processor,
+    normalize_state,
+    num_video_frames,
+    resolve_action_horizon,
+)
+from experiments.result_io import read_episode, write_episode
+from experiments.rollout_pool import RolloutDispatcher
 
 from easywam.data.lerobot.processors.wam_processor import WAMProcessor
-from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from easywam.data.lerobot.prompts import DEFAULT_PROMPT
-from experiments.local_policy import RemotePolicy
-from easywam.model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 
 from easywam.utils.config_resolvers import register_default_resolvers
 
@@ -48,82 +56,6 @@ class LiberoEvalRuntime:
     action_horizon: int
     input_w: int
     input_h: int
-
-
-def _normalize_mixed_precision(mixed_precision: str) -> str:
-    key = str(mixed_precision).strip().lower()
-    if key not in {"no", "fp16", "bf16"}:
-        raise ValueError(
-            f"Unsupported mixed_precision: {mixed_precision}. "
-            "Expected one of: ['no', 'fp16', 'bf16']."
-        )
-    return key
-
-
-def _mixed_precision_to_model_dtype(mixed_precision: str) -> torch.dtype:
-    precision = _normalize_mixed_precision(mixed_precision)
-    if precision == "no":
-        return torch.float32
-    if precision == "fp16":
-        return torch.float16
-    return torch.bfloat16
-
-
-def _resolve_eval_device(cfg: DictConfig) -> str:
-    eval_device = cfg.EVALUATION.get("device")
-    if eval_device is not None:
-        return str(eval_device)
-    return "cuda" if torch.cuda.is_available() else "cpu"
-
-
-def _resolve_dataset_stats_path(cfg: DictConfig) -> Path:
-    explicit = cfg.EVALUATION.get("dataset_stats_path")
-    candidates: list[Path] = []
-
-    if explicit is not None:
-        candidates.append(Path(os.path.expanduser(os.path.expandvars(str(explicit)))))
-
-    ckpt = Path(os.path.expanduser(os.path.expandvars(str(cfg.ckpt))))
-    for parent in list(ckpt.parents)[:4]:
-        candidates.append(parent / "dataset_stats.json")
-
-    seen = set()
-    for path in candidates:
-        resolved = path.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if resolved.exists():
-            return resolved
-
-    msg = (
-        "Failed to locate dataset_stats.json. Tried explicit "
-        "EVALUATION.dataset_stats_path and checkpoint parent directories. "
-        "Please pass EVALUATION.dataset_stats_path=/path/to/dataset_stats.json."
-    )
-    raise FileNotFoundError(msg)
-
-
-def _load_model_checkpoint(model: torch.nn.Module, ckpt: str) -> None:
-    model.load_checkpoint(ckpt, merge_lora=True)
-    logging.info("Loaded checkpoint via model.load_checkpoint: %s", ckpt)
-
-
-def _normalize_proprio(
-    proprio: np.ndarray,
-    processor: WAMProcessor,
-) -> torch.Tensor:
-    state_meta = processor.shape_meta["state"]
-    if len(state_meta) != 1:
-        raise ValueError(
-            "LIBERO eval currently expects a single merged state key in shape_meta['state']."
-        )
-    state_key = state_meta[0]["key"]
-
-    state_batch = {"state": {state_key: torch.as_tensor(proprio, dtype=torch.float32).unsqueeze(0)}}
-    state_batch = processor.action_state_transform(state_batch)
-    state_batch = processor.normalizer.forward(state_batch)
-    return state_batch["state"][state_key]
 
 
 def _obs_to_model_input(
@@ -176,7 +108,7 @@ def _obs_to_model_input(
         f"shape_meta.images={image_shapes}, concat_multi_camera={concatenation}."
     )
 
-    proprio = _normalize_proprio(_extract_sim_state(obs), processor)
+    proprio = normalize_state(_extract_sim_state(obs), processor)
     return rgb, proprio, imgs
 
 
@@ -193,27 +125,6 @@ def _extract_sim_state(obs: dict) -> np.ndarray:
         )
     ).astype(np.float32)
     return state
-
-
-def _denormalize_action(action: torch.Tensor, processor: WAMProcessor) -> np.ndarray:
-    if action.ndim != 2:
-        raise ValueError(f"Expected action tensor [T,D], got {tuple(action.shape)}")
-
-    action_meta = processor.shape_meta["action"]
-    if len(action_meta) != 1:
-        raise ValueError(
-            "LIBERO eval currently expects a single merged action key in shape_meta['action']."
-        )
-
-    action_key = action_meta[0]["key"]
-    normalizer = processor.normalizer.normalizers["action"][action_key]
-    action = action.unsqueeze(0).to(dtype=torch.float32, device="cpu")
-    denorm = normalizer.backward(action)
-    return denorm.numpy()
-
-
-def _get_num_video_frames(cfg: DictConfig) -> int:
-    return (int(cfg.data.train.num_frames) - 1) // int(cfg.data.train.action_video_freq_ratio) + 1
 
 
 def _validate_visualize_future_video_cfg(cfg: DictConfig) -> None:
@@ -326,8 +237,6 @@ def _predict_action_chunk(
     infer_kwargs = {
         "input_rgb": rgb,
         "action_horizon": action_horizon,
-        "negative_prompt": str(cfg.EVALUATION.get("negative_prompt", "")),
-        "text_cfg_scale": float(cfg.EVALUATION.get("text_cfg_scale", 1.0)),
         "num_inference_steps": num_inference_steps,
         "proprio": proprio,
         "sigma_shift": (
@@ -340,14 +249,8 @@ def _predict_action_chunk(
     }
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     predicted_future_frames = None
-    if visualize_future_video:
-        infer_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
-    elif bool(getattr(
-        model,
-        "_eval_supports_num_video_frames",
-        False,
-    )):
-        infer_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
+    if visualize_future_video or bool(getattr(model, "_eval_supports_num_video_frames", False)):
+        infer_kwargs["num_video_frames"] = num_video_frames(cfg)
 
     infer_started = time.perf_counter()
     pred = model.submit(
@@ -361,7 +264,7 @@ def _predict_action_chunk(
     timing["inference_seconds"] += time.perf_counter() - infer_started
     action = pred["action"]  # [T, D]
 
-    action = _denormalize_action(action, processor)[0]  # [T, D]
+    action = denormalize_action(action, processor)[0]  # [T, D]
 
     # The dataloader flips the sign of the gripper action to align with other datasets
     # (0 = close, 1 = open), so flip it back (-1 = open, +1 = close) before executing the action
@@ -394,7 +297,7 @@ def get_libero_image(obs):
         "wrist_image": wrist_img
     }
 
-def save_rollout_video(rollout_dir, rollout_images, idx, success, task_description, log_file=None, fps=24):
+def save_rollout_video(rollout_dir, rollout_images, idx, success, task_description, fps=24):
     """Saves an MP4 replay of an episode."""
     processed_task_description = task_description.lower().replace(" ", "_").replace("\n", "_").replace(".", "_")[:50]
     mp4_path = f"{rollout_dir}/{DATE_TIME}--episode={idx}--success={success}--task={processed_task_description}.mp4"
@@ -419,8 +322,6 @@ def save_rollout_video(rollout_dir, rollout_images, idx, success, task_descripti
         video_writer.append_data(frame)
     video_writer.close()
     print(f"Saved rollout MP4 at path {mp4_path}")
-    if log_file is not None:
-        log_file.write(f"Saved rollout MP4 at path {mp4_path}\n")
     return mp4_path
 
 
@@ -432,7 +333,6 @@ def save_prediction_video(
     replan_idx,
     success,
     task_description,
-    log_file=None,
     fps=8,
 ):
     """Saves an MP4 comparison of ground-truth and predicted future frames for one replanning clip."""
@@ -487,8 +387,6 @@ def save_prediction_video(
 
     save_mp4(stitched_frames, mp4_path, fps=fps)
     print(f"Saved predicted future comparison MP4 at path {mp4_path}")
-    if log_file is not None:
-        log_file.write(f"Saved predicted future comparison MP4 at path {mp4_path}\n")
     return mp4_path
 
 def quat2axisangle(quat):
@@ -549,11 +447,6 @@ class ActionEnsembler:
         averaged_action = np.mean(stacked_preds, axis=0)
         return averaged_action
 
-    def _cleanup(self, current_timestamp: int):
-        keys_to_delete = [ts for ts in self.action_cache.keys() if ts < current_timestamp]
-        for ts in keys_to_delete:
-            del self.action_cache[ts]
-
 
 def _get_video_mode(cfg: DictConfig) -> str:
     mode = str(cfg.EVALUATION.get("video_mode", "none")).strip().lower()
@@ -578,8 +471,9 @@ def run_single_episode(
     input_w: int,
     input_h: int,
     timing: dict[str, float],
+    max_steps: int,
 ) -> tuple[bool, str, int, list, list[dict[str, Any]], Optional[float]]:
-    max_steps = int(cfg.EVALUATION.max_steps)
+    max_steps = int(max_steps)
     replan_steps = int(cfg.EVALUATION.get("replan_steps", 5))
     num_steps_wait = int(cfg.EVALUATION.get("num_steps_wait", 5))
     use_action_ensembler = bool(cfg.EVALUATION.get("use_action_ensembler", False))
@@ -735,6 +629,8 @@ def evaluate_episode(
     action_horizon: int,
     input_w: int,
     input_h: int,
+    task_id: int,
+    max_steps: int,
 ) -> dict:
     timing = {
         "environment_initialize_seconds": 0.0,
@@ -742,6 +638,7 @@ def evaluate_episode(
         "inference_seconds": 0.0,
         "simulation_seconds": 0.0,
     }
+    resolved_task_id = int(task_id)
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     video_mode = _get_video_mode(cfg)
     if video_mode != "none":
@@ -760,12 +657,13 @@ def evaluate_episode(
         input_w=input_w,
         input_h=input_h,
         timing=timing,
+        max_steps=max_steps,
     )
     if video_mode == "all" or (video_mode == "failures" and not success):
         save_rollout_video(
             video_dir,
             replay_images,
-            f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+            f"task{resolved_task_id}_trial{trial_idx}",
             success=success,
             task_description=task_description,
         )
@@ -773,7 +671,7 @@ def evaluate_episode(
         if len(predicted_future_video_clips) == 0:
             logging.warning(
                 "No predicted future frames collected for task %s trial %s.",
-                cfg.EVALUATION.task_id,
+                resolved_task_id,
                 trial_idx,
             )
         else:
@@ -786,7 +684,7 @@ def evaluate_episode(
                     predicted_video_dir,
                     clip["gt_frames"],
                     clip["pred_frames"],
-                    f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+                    f"task{resolved_task_id}_trial{trial_idx}",
                     clip["replan_idx"],
                     success=success,
                     task_description=task_description,
@@ -795,7 +693,7 @@ def evaluate_episode(
                 predicted_video_dir,
                 all_gt_frames,
                 all_pred_frames,
-                f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+                f"task{resolved_task_id}_trial{trial_idx}",
                 "all",
                 success=success,
                 task_description=task_description,
@@ -819,51 +717,19 @@ def build_eval_runtime(cfg: DictConfig, *, load_model: bool = True) -> LiberoEva
     _validate_visualize_future_video_cfg(cfg)
     _get_video_mode(cfg)
 
-    model = None
-    if load_model:
-        PartialState().config = cfg
-        model_device = _resolve_eval_device(cfg)
-        model_dtype = _mixed_precision_to_model_dtype(cfg.get("mixed_precision", "bf16"))
-        model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
-        model = configure_model_execution(
-            model,
-            vae_micro_batch_size=cfg.get("vae_micro_batch_size", 1),
-            inference_cross_kv_reuse=cfg.get("inference_cross_kv_reuse", True),
-        )
-        _load_model_checkpoint(model, str(cfg.ckpt))
-        model = model.to(model_device).eval()
-        model = configure_inference_compile_from_config(model, cfg.EVALUATION)
-        model._eval_supports_num_video_frames = (
-            "num_video_frames" in inspect.signature(model.infer_action_batch).parameters
-        )
-
-    dataset_stats_path = _resolve_dataset_stats_path(cfg)
-    dataset_stats = load_dataset_stats_from_json(str(dataset_stats_path))
-    processor: WAMProcessor = instantiate(cfg.data.train.processor).eval()
-    processor.set_normalizer_from_stats(dataset_stats)
-    logging.info("Using dataset stats: %s", dataset_stats_path)
-
-    action_horizon_cfg = cfg.EVALUATION.get("action_horizon", None)
-    action_horizon = (
-        int(cfg.data.train.num_frames) - 1
-        if action_horizon_cfg is None
-        else int(action_horizon_cfg)
-    )
-    if action_horizon <= 0:
-        raise ValueError(f"EVALUATION.action_horizon must be positive, got {action_horizon}")
+    model = load_eval_model(cfg) if load_model else None
+    processor, _ = load_eval_processor(cfg)
+    action_horizon = resolve_action_horizon(cfg)
 
     video_size = cfg.data.train.get("video_size", [224, 224])
     if len(video_size) != 2:
         raise ValueError(f"data.train.video_size must be [H, W], got {video_size}")
-    input_h = int(video_size[0])
-    input_w = int(video_size[1])
-
     return LiberoEvalRuntime(
         model=model,
         processor=processor,
         action_horizon=action_horizon,
-        input_w=input_w,
-        input_h=input_h,
+        input_w=int(video_size[1]),
+        input_h=int(video_size[0]),
     )
 
 
@@ -874,17 +740,105 @@ def open_task_environment(cfg, task, create_env):
     )
 
 
-def evaluate_task_episode(cfg, runtime, *, initial_states, episode_id, env, task_description):
+def evaluate_task_episode(
+    cfg,
+    runtime,
+    *,
+    initial_states,
+    episode_id,
+    env,
+    task_description,
+    suite_name: str,
+    task_id: int,
+    max_steps: int,
+):
     started = time.perf_counter()
-    suite = str(cfg.EVALUATION.task_suite_name)
-    task_id = int(cfg.EVALUATION.task_id)
+    suite = str(suite_name)
+    resolved_task_id = int(task_id)
     if not 0 <= episode_id < len(initial_states):
-        raise ValueError(f"{suite}:{task_id} lacks published initial state {episode_id}.")
+        raise ValueError(f"{suite}:{resolved_task_id} lacks published initial state {episode_id}.")
     directory = Path(cfg.EVALUATION.output_dir) / suite
     result = evaluate_episode(
         env, task_description, initial_states[episode_id], episode_id, runtime.model, runtime.processor,
         cfg, directory / "videos", directory / "predicted_videos",
         action_horizon=runtime.action_horizon, input_w=runtime.input_w, input_h=runtime.input_h,
+        task_id=resolved_task_id, max_steps=max_steps,
     )
     result["duration"] = time.perf_counter() - started
     return result
+
+
+def run_libero_worker_actors(
+    cfg: DictConfig,
+    *,
+    task_file: Path,
+    output_dir: Path,
+    open_suite: Callable[[str], Any],
+    create_env: Callable[..., Any],
+    verify_task_name: bool = False,
+) -> None:
+    if os.environ.get("EASYWAM_POOL_ROLE") == "policy":
+        serve_local_policy(cfg, build_eval_runtime)
+        return
+    dispatcher = RolloutDispatcher(task_file)
+    if not dispatcher.tasks:
+        return
+    base_runtime = build_eval_runtime(cfg, load_model=False)
+    actor_count = int(os.environ["EASYWAM_ACTORS"])
+
+    def actor_main(actor_index: int) -> None:
+        suites: dict[str, Any] = {}
+        task_key = None
+        with ExitStack() as environments, PolicyConnectionPool() as connections:
+            while True:
+                preferred = None if task_key is None else f"{task_key[0]}:{task_key[1]}"
+                with dispatcher.job(preferred_group=preferred, spread_groups=True) as claimed:
+                    if claimed is None:
+                        return
+                    task_index, raw, endpoint = claimed
+                    job = json.loads(raw)
+                    if read_episode(output_dir, job) is not None:
+                        continue
+                    suite_name = job["suite"]
+                    task_id = job["task_id"]
+                    if suite_name not in suites:
+                        suites[suite_name] = open_suite(suite_name)
+                    suite = suites[suite_name]
+                    if verify_task_name and str(suite.get_task(task_id).name) != job["task_name"]:
+                        raise RuntimeError(f"Task manifest mismatch for {suite_name}:{task_id}.")
+                    if task_key != (suite_name, task_id):
+                        task_key = None
+                        environments.close()
+                        initial_states = suite.get_task_init_states(task_id)
+                        env, description = open_task_environment(cfg, suite.get_task(task_id), create_env)
+                        environments.callback(env.close)
+                        task_key = (suite_name, task_id)
+                    logging.info(
+                        "[Episode %d/%d] Actor %d started %s:%d:%d",
+                        task_index + 1, len(dispatcher.tasks), actor_index, suite_name, task_id,
+                        job["episode_id"],
+                    )
+                    try:
+                        policy = connections.get(endpoint)
+                        runtime = replace(base_runtime, model=policy)
+                        result = evaluate_task_episode(
+                            cfg, runtime, initial_states=initial_states, episode_id=job["episode_id"],
+                            env=env, task_description=description,
+                            suite_name=suite_name, task_id=task_id, max_steps=job["max_steps"],
+                        )
+                    except Exception:
+                        connections.drop(endpoint)
+                        task_key = None
+                        environments.close()
+                        raise
+                    write_episode(output_dir, job, result)
+                    logging.info(
+                        "[Episode %d/%d] %s:%d:%d %s after %d steps (%.2fs)",
+                        task_index + 1, len(dispatcher.tasks), suite_name, task_id, job["episode_id"],
+                        result["termination"], result["steps"], result["duration"],
+                    )
+
+    with ThreadPoolExecutor(max_workers=actor_count, thread_name_prefix="rollout") as executor:
+        futures = [executor.submit(actor_main, index) for index in range(actor_count)]
+        for future in futures:
+            future.result()

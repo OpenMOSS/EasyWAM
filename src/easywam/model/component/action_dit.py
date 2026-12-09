@@ -4,17 +4,15 @@ from typing import Any, Dict, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from einops import rearrange
 
 from ..backbone.protocol import BLOCK_PROTOCOL_STANDARD
 from .dit import EmbedND, MLPEmbedder, Modulation, QKNorm, SiLUActivation, apply_rope
 
-from easywam.model.helpers.rope import apply_prepared_rope, prepare_rope, rope_apply
+from easywam.model.helpers.rope import apply_prepared_rope, prepare_rope
 from easywam.utils.logging_config import get_logger
 
 from ..helpers.gradient import gradient_checkpoint_forward
 from .attention import (
-    KeyPaddingMask,
     StructuredAttentionMask,
     prepare_key_padding_mask,
     require_attention_backend,

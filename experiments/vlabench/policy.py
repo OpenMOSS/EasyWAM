@@ -15,13 +15,18 @@ import threading
 
 import numpy as np
 import torch
-from hydra.utils import instantiate
 
 from easywam.data.lerobot.prompts import DEFAULT_PROMPT
-from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from experiments.batched_inference import DynamicInferenceBatcher
-from easywam.model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
-from easywam.utils.pytorch_utils import mixed_precision_to_dtype, set_global_seed
+from experiments.policy_utils import (
+    denormalize_action,
+    load_eval_model,
+    load_eval_processor,
+    normalize_state,
+    num_video_frames,
+    resolve_action_horizon,
+)
+from easywam.utils.pytorch_utils import set_global_seed
 from experiments.vlabench.vlabench_utils import image_tensor
 
 
@@ -63,27 +68,13 @@ class VLABenchRuntime:
         checkpoint = Path(str(cfg.ckpt)).expanduser().resolve()
         if not checkpoint.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
-        stats_path = evaluation.dataset_stats_path
-        if stats_path is None:
-            stats_path = next((p / "dataset_stats.json" for p in checkpoint.parents
-                               if (p / "dataset_stats.json").is_file()), None)
-        if stats_path is None or not Path(str(stats_path)).is_file():
-            raise FileNotFoundError("Set EVALUATION.dataset_stats_path to the training statistics")
         set_global_seed(int(cfg.seed))
-        self.model = instantiate(cfg.model, device=str(evaluation.device),
-                                 model_dtype=mixed_precision_to_dtype(str(cfg.mixed_precision)))
-        self.model.load_checkpoint(checkpoint, merge_lora=True)
-        self.model.eval()
-        configure_model_execution(self.model, vae_micro_batch_size=cfg.vae_micro_batch_size,
-                                  inference_cross_kv_reuse=cfg.inference_cross_kv_reuse)
-        configure_inference_compile_from_config(self.model, evaluation)
-        self.processor = instantiate(cfg.data.train.processor)
-        self.processor.eval()
-        self.processor.set_normalizer_from_stats(load_dataset_stats_from_json(str(stats_path)))
-        self.horizon = int(evaluation.action_horizon or (cfg.data.train.num_frames - 1))
-        if self.horizon <= 0 or int(evaluation.replan_steps) <= 0 or int(evaluation.num_inference_steps) <= 0:
+        self.processor, _ = load_eval_processor(cfg)
+        self.model = load_eval_model(cfg)
+        self.horizon = resolve_action_horizon(cfg)
+        if int(evaluation.replan_steps) <= 0 or int(evaluation.num_inference_steps) <= 0:
             raise ValueError("Action horizon, replan steps and inference steps must be positive")
-        self.num_video_frames = 1 + (int(cfg.data.train.num_frames)-1)//int(cfg.data.train.action_video_freq_ratio)
+        self.num_video_frames = num_video_frames(cfg)
         self.cfg = cfg
         self.batcher = DynamicInferenceBatcher(
             self.model, max_batch_size=int(cfg.MULTIRUN.inference_batch_size),
@@ -92,22 +83,18 @@ class VLABenchRuntime:
 
     @torch.inference_mode()
     def predict_chunk(self, payload, seed):
-        state = torch.as_tensor(np.asarray(payload["state"], dtype=np.float32)).reshape(1, 1, 10)
-        if not torch.isfinite(state).all():
+        raw_state = np.asarray(payload["state"], dtype=np.float32).reshape(10)
+        if not np.isfinite(raw_state).all():
             raise ValueError("Nonfinite proprioception")
-        state = self.processor.normalizer.forward({"state": {"default": state}})["state"]["default"]
+        state = normalize_state(raw_state, self.processor)
         ev = self.cfg.EVALUATION
         kwargs = dict(action_horizon=self.horizon, num_inference_steps=int(ev.num_inference_steps),
-                      text_cfg_scale=float(ev.text_cfg_scale), negative_prompt=str(ev.negative_prompt),
                       sigma_shift=None if ev.sigma_shift is None else float(ev.sigma_shift),
                       rand_device=str(ev.rand_device), num_video_frames=self.num_video_frames)
         result = self.batcher.submit("action", prompt=DEFAULT_PROMPT.format(task=payload["instruction"]),
                                      input_image=image_tensor(payload["cameras"]),
-                                     proprio=state[0, 0], seed=seed, **kwargs)
-        action = result["action"].detach().cpu().float().unsqueeze(0)
-        # Use the same normalizer as training, without postprocess's window slicing.
-        denormalized = self.processor.normalizer.normalizers["action"]["default"].backward(action)
-        return denormalized[0].numpy()
+                                     proprio=state[0], seed=seed, **kwargs)
+        return denormalize_action(result["action"], self.processor)[0]
 
     def new_session(self):
         return PolicySession(self.predict_chunk, min(int(self.cfg.EVALUATION.replan_steps), self.horizon),
