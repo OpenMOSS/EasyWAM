@@ -4,7 +4,7 @@ from typing import Any, Optional, Sequence, Union
 
 import torch
 
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 
 from .component.attention import AttentionSegment, StructuredAttentionMask, build_structured_attention_mask
 from .easywam_mot import EasyWAMMoT

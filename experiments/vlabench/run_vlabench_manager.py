@@ -29,7 +29,7 @@ from experiments.rollout_pool import (
 )
 from experiments.vlabench.vlabench_utils import build_jobs, make_manifest, upstream_identity
 from experiments.vlabench.result_utils import is_complete, result_path, summarize_results, write_json_atomic
-from utils.config_resolvers import register_default_resolvers
+from easywam.utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
 

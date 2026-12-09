@@ -20,7 +20,7 @@ for path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from utils.config_resolvers import register_default_resolvers
+from easywam.utils.config_resolvers import register_default_resolvers
 from experiments.result_io import read_episode, write_episode
 from experiments.robotwin.robotwin_utils import _resolve_dataset_stats_path, _resolve_path
 from experiments.robotwin.simulator import DONE_MARKER, RECORD_MARKER

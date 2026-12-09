@@ -5,8 +5,8 @@ from typing import Any, Optional, Sequence, Union
 import torch
 import torch.nn.functional as F
 
-from model.helpers.static_cache import cache_static_method
-from utils.logging_config import get_logger
+from easywam.model.helpers.static_cache import cache_static_method
+from easywam.utils.logging_config import get_logger
 
 from .component.attention import (
     AttentionSegment,

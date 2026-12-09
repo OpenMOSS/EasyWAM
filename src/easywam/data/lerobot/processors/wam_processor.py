@@ -5,8 +5,8 @@ import torch
 import numpy as np
 from copy import deepcopy
 from ..utils.normalizer import LinearNormalizer, NormMode
-from utils.pytorch_utils import dict_apply
-from utils.logging_config import get_logger
+from easywam.utils.pytorch_utils import dict_apply
+from easywam.utils.logging_config import get_logger
 from .base_processor import BaseProcessor
 
 logger = get_logger(__name__)

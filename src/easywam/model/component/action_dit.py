@@ -9,8 +9,8 @@ from einops import rearrange
 from ..backbone.protocol import BLOCK_PROTOCOL_STANDARD
 from .dit import EmbedND, MLPEmbedder, Modulation, QKNorm, SiLUActivation, apply_rope
 
-from model.helpers.rope import apply_prepared_rope, prepare_rope, rope_apply
-from utils.logging_config import get_logger
+from easywam.model.helpers.rope import apply_prepared_rope, prepare_rope, rope_apply
+from easywam.utils.logging_config import get_logger
 
 from ..helpers.gradient import gradient_checkpoint_forward
 from .attention import (

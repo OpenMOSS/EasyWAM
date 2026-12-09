@@ -17,11 +17,11 @@ import numpy as np
 import torch
 from hydra.utils import instantiate
 
-from data.lerobot.prompts import DEFAULT_PROMPT
-from data.lerobot.utils.normalizer import load_dataset_stats_from_json
+from easywam.data.lerobot.prompts import DEFAULT_PROMPT
+from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from experiments.batched_inference import DynamicInferenceBatcher
-from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
-from utils.pytorch_utils import mixed_precision_to_dtype, set_global_seed
+from easywam.model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
+from easywam.utils.pytorch_utils import mixed_precision_to_dtype, set_global_seed
 from experiments.vlabench.vlabench_utils import image_tensor
 
 

@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from model.helpers.static_cache import cache_static_method
+from easywam.model.helpers.static_cache import cache_static_method
 
 from ..protocol import BLOCK_PROTOCOL_STANDARD
 from ...component.attention import (
@@ -20,7 +20,7 @@ from ...component.attention import (
     normalize_attention_backend,
     run_attention,
 )
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 
 
 logger = get_logger(__name__)

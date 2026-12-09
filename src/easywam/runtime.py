@@ -8,12 +8,12 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
 
-from utils.logging_config import get_logger, setup_logging
-from utils.pytorch_utils import (
+from easywam.utils.logging_config import get_logger, setup_logging
+from easywam.utils.pytorch_utils import (
     mixed_precision_to_dtype as _mixed_precision_to_model_dtype,
     normalize_mixed_precision as _normalize_mixed_precision,
 )
-from data.lerobot.resources import reuse_during_construction
+from easywam.data.lerobot.resources import reuse_during_construction
 
 logger = get_logger(__name__)
 
@@ -21,7 +21,7 @@ logger = get_logger(__name__)
 def _apply_video_dit_lora(model, lora):
     if lora is None:
         return model
-    from model.component.lora import inject_video_dit_lora
+    from easywam.model.component.lora import inject_video_dit_lora
 
     inject_video_dit_lora(model.video_dit, lora)
     return model
@@ -117,19 +117,19 @@ def _create_easywam_mot(
 
 
 def create_easywam_mot(*args, **kwargs):
-    from model.easywam_mot import EasyWAMMoT
+    from easywam.model.easywam_mot import EasyWAMMoT
 
     return _create_easywam_mot(EasyWAMMoT, *args, **kwargs)
 
 
 def create_easywam_mot_joint(*args, **kwargs):
-    from model.easywam_mot_joint import EasyWAMMoTJoint
+    from easywam.model.easywam_mot_joint import EasyWAMMoTJoint
 
     return _create_easywam_mot(EasyWAMMoTJoint, *args, **kwargs)
 
 
 def create_easywam_mot_idm(*args, **kwargs):
-    from model.easywam_mot_idm import EasyWAMMoTIDM
+    from easywam.model.easywam_mot_idm import EasyWAMMoTIDM
 
     return _create_easywam_mot(EasyWAMMoTIDM, *args, **kwargs)
 
@@ -149,7 +149,7 @@ def create_easywam_unified(
     model_dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
 ):
-    from model.easywam_unified import EasyWAMUnified
+    from easywam.model.easywam_unified import EasyWAMUnified
 
     if backbone is None:
         raise ValueError("`backbone` configuration is required.")
@@ -208,7 +208,7 @@ def create_easywam_hidden(
     model_dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
 ):
-    from model.easywam_hidden import EasyWAMHidden
+    from easywam.model.easywam_hidden import EasyWAMHidden
 
     if backbone is None:
         raise ValueError("`backbone` configuration is required.")
@@ -268,7 +268,7 @@ def create_easywam_hidden(
 
 @reuse_during_construction
 def build_datasets(data_cfg: DictConfig):
-    from utils import misc
+    from easywam.utils import misc
 
     train_ds = instantiate(data_cfg.train)
     if data_cfg.get("val") is None:
@@ -287,8 +287,8 @@ def build_datasets(data_cfg: DictConfig):
 
 def run_training(cfg: DictConfig):
     from accelerate import Accelerator
-    from trainer import EasyWAMTrainer
-    from utils import misc
+    from easywam.trainer import EasyWAMTrainer
+    from easywam.utils import misc
 
     mixed_precision = _normalize_mixed_precision(cfg.mixed_precision)
     accelerator = Accelerator(
@@ -310,7 +310,7 @@ def run_training(cfg: DictConfig):
     model = instantiate(
         cfg.model, model_dtype=model_dtype, device=str(accelerator.device)
     )
-    from model.helpers.inference import configure_model_execution
+    from easywam.model.helpers.inference import configure_model_execution
 
     model = configure_model_execution(
         model,

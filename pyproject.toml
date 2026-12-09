@@ -43,12 +43,13 @@ dependencies = [
   "wandb==0.23.1",
 ]
 
-[tool.setuptools]
-py-modules = ["runtime", "trainer"]
-
 [tool.setuptools.package-dir]
 "" = "src"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["data*", "model*", "utils*"]
+include = ["easywam*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "src"]

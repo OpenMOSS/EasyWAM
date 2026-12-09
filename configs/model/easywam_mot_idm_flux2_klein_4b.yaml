@@ -2,5 +2,5 @@ defaults:
   - easywam_mot_flux2_klein_4b
   - _self_
 
-_target_: runtime.create_easywam_mot_idm
+_target_: easywam.runtime.create_easywam_mot_idm
 video_cond_noise_prob: 0.5

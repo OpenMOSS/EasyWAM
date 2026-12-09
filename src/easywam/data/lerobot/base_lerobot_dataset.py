@@ -7,7 +7,7 @@ from .lerobot.lerobot_dataset import LeRobotDatasetMetadata, MultiLeRobotDataset
 
 import os
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 from .processors.base_processor import BaseProcessor
 from .resources import reuse_during_construction, shared_resource
 

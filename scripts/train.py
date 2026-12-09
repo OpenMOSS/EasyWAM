@@ -1,8 +1,8 @@
 import hydra
 from omegaconf import DictConfig
 
-from runtime import run_training
-from utils.config_resolvers import register_default_resolvers
+from easywam.runtime import run_training
+from easywam.utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
 

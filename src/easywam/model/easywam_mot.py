@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.helpers.static_cache import cache_static_method
+from easywam.model.helpers.static_cache import cache_static_method
 
 from .backbone.protocol import BLOCK_PROTOCOL_STAGED
 from .component.action_dit import (

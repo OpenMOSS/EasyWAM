@@ -5,7 +5,7 @@ from typing import Any
 
 import torch
 
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 from ...helpers.io import LocalModelFile, load_state_dict
 from ..contract import BackboneComponents, TextEncoderComponents, TextEncoding
 from .action_initialization import initialize_action

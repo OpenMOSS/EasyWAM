@@ -5,7 +5,7 @@ import torch
 import numpy as np
 from copy import deepcopy
 from ..utils.normalizer import LinearNormalizer, NormMode
-from utils.pytorch_utils import dict_apply
+from easywam.utils.pytorch_utils import dict_apply
 
 
 class BaseProcessor(ABC):

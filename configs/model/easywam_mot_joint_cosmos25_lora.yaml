@@ -3,7 +3,7 @@ defaults:
   - lora: video_dit
   - _self_
 
-_target_: runtime.create_easywam_mot_joint
+_target_: easywam.runtime.create_easywam_mot_joint
 attention_backend: ${model.backbone.attention_backend}
 state_dim: ${data.train.processor.proprio_output_dim}
 state_position: sequence

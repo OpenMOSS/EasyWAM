@@ -24,12 +24,12 @@ from torch.optim.lr_scheduler import (
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from utils.fs import ensure_dir
-from utils.logging_config import get_logger, setup_logging
-from utils.pytorch_utils import set_global_seed, normalize_mixed_precision
-from utils.samplers import ResumableEpochSampler
-from utils.video_io import save_mp4
-from utils.video_metrics import (
+from easywam.utils.fs import ensure_dir
+from easywam.utils.logging_config import get_logger, setup_logging
+from easywam.utils.pytorch_utils import set_global_seed, normalize_mixed_precision
+from easywam.utils.samplers import ResumableEpochSampler
+from easywam.utils.video_io import save_mp4
+from easywam.utils.video_metrics import (
     pil_frames_to_video_tensor,
     video_psnr,
     video_ssim_triplet,
@@ -514,7 +514,7 @@ class EasyWAMTrainer:
 
     @staticmethod
     def _apply_dit_only_train_mode(model):
-        from model.component.lora import has_lora, set_video_dit_lora_trainable
+        from easywam.model.component.lora import has_lora, set_video_dit_lora_trainable
 
         model.eval()
         model.requires_grad_(False)

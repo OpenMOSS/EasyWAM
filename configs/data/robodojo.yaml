@@ -1,5 +1,5 @@
 train:
-  _target_: data.lerobot.robot_video_dataset.RobotVideoDataset
+  _target_: easywam.data.lerobot.robot_video_dataset.RobotVideoDataset
   dataset_dirs:
     - ./data/robodojo-lerobot-v3.0
   shape_meta:
@@ -32,7 +32,7 @@ train:
   skip_padding_as_possible: false
   concat_multi_camera: "robotwin"
   processor:
-    _target_: data.lerobot.processors.wam_processor.WAMProcessor
+    _target_: easywam.data.lerobot.processors.wam_processor.WAMProcessor
     shape_meta: ${data.train.shape_meta}
     num_obs_steps: ${data.train.num_frames}
     num_output_cameras: 3
@@ -47,11 +47,11 @@ train:
     norm_exception_mode: null
 
     action_state_merger:
-      _target_: data.lerobot.transforms.action_state_merger.ConcatLeftAlign
+      _target_: easywam.data.lerobot.transforms.action_state_merger.ConcatLeftAlign
 
     train_transforms:
       cam_high:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [256, 320]
         - _target_: torchvision.transforms.ColorJitter
@@ -60,7 +60,7 @@ train:
           saturation: 0.2
           hue: 0.0
       cam_left_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
         - _target_: torchvision.transforms.ColorJitter
@@ -69,7 +69,7 @@ train:
           saturation: 0.2
           hue: 0.0
       cam_right_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
         - _target_: torchvision.transforms.ColorJitter
@@ -79,15 +79,15 @@ train:
           hue: 0.0
     val_transforms:
       cam_high:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [256, 320]
       cam_left_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
       cam_right_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
   text_embedding_cache_dir: ./data/text_embeds_cache/robodojo/${model.backbone.name}
@@ -96,7 +96,7 @@ train:
   mixed_precision: ${mixed_precision}
 
 val:
-  _target_: data.lerobot.robot_video_dataset.RobotVideoDataset
+  _target_: easywam.data.lerobot.robot_video_dataset.RobotVideoDataset
   dataset_dirs:
     - ./data/robodojo-lerobot-v3.0/
   shape_meta:
@@ -129,7 +129,7 @@ val:
   skip_padding_as_possible: false
   concat_multi_camera: "robotwin"
   processor:
-    _target_: data.lerobot.processors.wam_processor.WAMProcessor
+    _target_: easywam.data.lerobot.processors.wam_processor.WAMProcessor
     shape_meta: ${data.train.shape_meta}
     num_obs_steps: ${data.train.num_frames}
     num_output_cameras: 3
@@ -144,11 +144,11 @@ val:
     norm_exception_mode: null
 
     action_state_merger:
-      _target_: data.lerobot.transforms.action_state_merger.ConcatLeftAlign
+      _target_: easywam.data.lerobot.transforms.action_state_merger.ConcatLeftAlign
 
     train_transforms:
       cam_high:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [256, 320]
         - _target_: torchvision.transforms.ColorJitter
@@ -157,7 +157,7 @@ val:
           saturation: 0.2
           hue: 0.0
       cam_left_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
         - _target_: torchvision.transforms.ColorJitter
@@ -166,7 +166,7 @@ val:
           saturation: 0.2
           hue: 0.0
       cam_right_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
         - _target_: torchvision.transforms.ColorJitter
@@ -176,15 +176,15 @@ val:
           hue: 0.0
     val_transforms:
       cam_high:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [256, 320]
       cam_left_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
       cam_right_wrist:
-        - _target_: data.lerobot.transforms.image.ToTensor
+        - _target_: easywam.data.lerobot.transforms.image.ToTensor
         - _target_: torchvision.transforms.Resize
           size: [128, 160]
   text_embedding_cache_dir: ./data/text_embeds_cache/robodojo/${model.backbone.name}

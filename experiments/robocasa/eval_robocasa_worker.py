@@ -28,20 +28,20 @@ for path in (PROJECT_ROOT, SRC_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from data.lerobot.processors.wam_processor import WAMProcessor  # noqa: E402
-from data.lerobot.prompts import DEFAULT_PROMPT  # noqa: E402
-from data.lerobot.utils.normalizer import load_dataset_stats_from_json  # noqa: E402
+from easywam.data.lerobot.processors.wam_processor import WAMProcessor  # noqa: E402
+from easywam.data.lerobot.prompts import DEFAULT_PROMPT  # noqa: E402
+from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json  # noqa: E402
 from experiments.robocasa.simulator import CAMERA_KEYS, STATE_KEYS, RoboCasaEnvProcess  # noqa: E402
 from experiments.local_policy import RemotePolicy, connect_policy, serve_local_policy
 from experiments.rollout_pool import RolloutDispatcher
 from experiments.result_io import read_episode, write_episode
 from experiments.robocasa.robocasa_utils import ACTION_STEPS, CONSTRUCTOR_SEED, NATIVE_ENVS
-from model.helpers.inference import (  # noqa: E402
+from easywam.model.helpers.inference import (  # noqa: E402
     configure_inference_compile_from_config,
     configure_model_execution,
 )
 
-from utils.config_resolvers import register_default_resolvers
+from easywam.utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
 

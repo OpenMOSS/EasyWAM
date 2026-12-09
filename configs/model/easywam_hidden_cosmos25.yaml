@@ -2,7 +2,7 @@ defaults:
   - backbone: cosmos25
   - _self_
 
-_target_: runtime.create_easywam_hidden
+_target_: easywam.runtime.create_easywam_hidden
 attention_backend: ${model.backbone.attention_backend}
 action_dim: ${data.train.processor.action_output_dim}
 state_dim: ${data.train.processor.proprio_output_dim}

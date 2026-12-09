@@ -28,13 +28,13 @@ if str(SRC_ROOT) not in sys.path:
 
 from experiments.image_utils import center_crop_resize as _center_crop_resize
 
-from data.lerobot.processors.wam_processor import WAMProcessor
-from data.lerobot.utils.normalizer import load_dataset_stats_from_json
-from data.lerobot.prompts import DEFAULT_PROMPT
+from easywam.data.lerobot.processors.wam_processor import WAMProcessor
+from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json
+from easywam.data.lerobot.prompts import DEFAULT_PROMPT
 from experiments.local_policy import RemotePolicy
-from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
+from easywam.model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 
-from utils.config_resolvers import register_default_resolvers
+from easywam.utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
 
@@ -483,7 +483,7 @@ def save_prediction_video(
         f"{rollout_dir}/{DATE_TIME}--episode={idx}--success={success}"
         f"--task={processed_task_description}--replan={replan_tag}--gt-pred.mp4"
     )
-    from utils.video_io import save_mp4
+    from easywam.utils.video_io import save_mp4
 
     save_mp4(stitched_frames, mp4_path, fps=fps)
     print(f"Saved predicted future comparison MP4 at path {mp4_path}")

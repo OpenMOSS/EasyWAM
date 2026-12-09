@@ -12,18 +12,18 @@ import torch.distributed as dist
 from omegaconf import DictConfig, ListConfig
 from tqdm import tqdm
 
-from data.lerobot.robot_video_dataset import DEFAULT_PROMPT
-from data.lerobot.lerobot.datasets.utils import load_info
-from data.lerobot.text_embedding_cache import (
+from easywam.data.lerobot.robot_video_dataset import DEFAULT_PROMPT
+from easywam.data.lerobot.lerobot.datasets.utils import load_info
+from easywam.data.lerobot.text_embedding_cache import (
     build_text_embedding_payload,
     load_text_embedding_cache,
     prompt_hash,
     text_embedding_cache_filename,
 )
-from model.backbone import load_backbone_text_encoder, normalize_backbone_config
-from utils.pytorch_utils import mixed_precision_to_dtype
-from utils.config_resolvers import register_default_resolvers
-from utils.logging_config import get_logger, setup_logging
+from easywam.model.backbone import load_backbone_text_encoder, normalize_backbone_config
+from easywam.utils.pytorch_utils import mixed_precision_to_dtype
+from easywam.utils.config_resolvers import register_default_resolvers
+from easywam.utils.logging_config import get_logger, setup_logging
 
 register_default_resolvers()
 logger = get_logger(__name__)

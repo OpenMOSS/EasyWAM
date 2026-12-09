@@ -2,7 +2,7 @@ defaults:
   - easywam_mot_flux2_klein_4b
   - _self_
 
-_target_: runtime.create_easywam_hidden
+_target_: easywam.runtime.create_easywam_hidden
 action_dim: ${data.train.processor.action_output_dim}
 video_hidden_layer: ${model.backbone.video_hidden_layer}
 detach_video_hidden: true

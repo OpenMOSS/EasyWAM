@@ -135,8 +135,8 @@ def main(cfg: DictConfig) -> None:
             summarize_results(output_dir, tasks, selected, episodes)
             return
 
-        if str(cfg.model.get("_target_", "")).startswith("runtime.create_easywam_"):
-            from model.helpers.checkpoint import check_policy_checkpoint_metadata
+        if str(cfg.model.get("_target_", "")).startswith("easywam.runtime.create_easywam_"):
+            from easywam.model.helpers.checkpoint import check_policy_checkpoint_metadata
 
             check_policy_checkpoint_metadata(checkpoint)
 

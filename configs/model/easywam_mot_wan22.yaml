@@ -2,7 +2,7 @@ defaults:
   - backbone: wan22
   - _self_
 
-_target_: runtime.create_easywam_mot
+_target_: easywam.runtime.create_easywam_mot
 attention_backend: ${model.backbone.attention_backend}
 state_dim: ${data.train.processor.proprio_output_dim}
 state_position: sequence

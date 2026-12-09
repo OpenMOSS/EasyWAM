@@ -17,9 +17,9 @@ from ...component.attention import (
     run_attention,
 )
 
-from model.helpers.rope import apply_prepared_rope, prepare_rope, rope_apply
-from model.helpers.static_cache import cache_static_method
-from utils.logging_config import get_logger
+from easywam.model.helpers.rope import apply_prepared_rope, prepare_rope, rope_apply
+from easywam.model.helpers.static_cache import cache_static_method
+from easywam.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
 

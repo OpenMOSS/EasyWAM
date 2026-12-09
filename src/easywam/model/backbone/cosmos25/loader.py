@@ -7,7 +7,7 @@ from typing import Optional
 
 import torch
 
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 from ..contract import BackboneComponents, TextEncoderComponents, TextEncoding
 from .action_initialization import initialize_action
 from .cosmos_video_dit import Cosmos25DiTConfig, Cosmos25VideoDiT

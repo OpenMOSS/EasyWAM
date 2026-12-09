@@ -3,9 +3,9 @@ import torch
 import json
 from collections import defaultdict
 import numpy as np
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 
-from utils.pytorch_utils import dict_apply
+from easywam.utils.pytorch_utils import dict_apply
 from pathlib import Path
 from ..resources import shared_resource
 

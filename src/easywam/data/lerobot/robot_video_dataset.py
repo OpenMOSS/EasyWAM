@@ -19,8 +19,8 @@ from .text_embedding_cache import (
 from ..dataset_utils import ResizeSmallestSideAspectPreserving, CenterCrop, Normalize
 from .prompts import DEFAULT_PROMPT
 from .resources import reuse_during_construction, shared_resource
-from utils.logging_config import get_logger
-from utils import misc, pytorch_utils
+from easywam.utils.logging_config import get_logger
+from easywam.utils import misc, pytorch_utils
 from accelerate import PartialState
 
 logger = get_logger(__name__)

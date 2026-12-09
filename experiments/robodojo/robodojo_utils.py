@@ -203,7 +203,7 @@ def _sim_launch(
 
 
 def policy_config(cfg: DictConfig, checkpoint: Path, dataset_stats: Path) -> str:
-    from utils.config_resolvers import register_default_resolvers
+    from easywam.utils.config_resolvers import register_default_resolvers
 
     register_default_resolvers()
     values = OmegaConf.to_container(cfg, resolve=True)

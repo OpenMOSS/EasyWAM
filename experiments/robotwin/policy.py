@@ -22,9 +22,9 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from data.lerobot.processors.wam_processor import WAMProcessor
-from data.lerobot.prompts import DEFAULT_PROMPT
-from data.lerobot.utils.normalizer import load_dataset_stats_from_json
+from easywam.data.lerobot.processors.wam_processor import WAMProcessor
+from easywam.data.lerobot.prompts import DEFAULT_PROMPT
+from easywam.data.lerobot.utils.normalizer import load_dataset_stats_from_json
 from experiments.local_policy import receive, send
 from experiments.batched_inference import DynamicInferenceBatcher
 from experiments.image_utils import (
@@ -32,7 +32,7 @@ from experiments.image_utils import (
     resize_rgb as _resize_rgb,
     rgb_to_tensor,
 )
-from model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
+from easywam.model.helpers.inference import configure_inference_compile_from_config, configure_model_execution
 
 logger = logging.getLogger(__name__)
 

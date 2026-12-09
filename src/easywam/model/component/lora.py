@@ -9,7 +9,7 @@ from omegaconf import DictConfig, OmegaConf
 from peft import LoraConfig, inject_adapter_in_model
 from peft.tuners.lora.layer import LoraLayer
 
-from utils.logging_config import get_logger
+from easywam.utils.logging_config import get_logger
 
 
 logger = get_logger(__name__)
