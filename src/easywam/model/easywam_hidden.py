@@ -1136,17 +1136,28 @@ class EasyWAMHidden(nn.Module):
             rand_device=rand_device,
         )
 
-    def save_checkpoint(self, path, optimizer=None, step=None):
+    def save_checkpoint(self, path, optimizer=None, step=None, state_dict=None):
         from .component.lora import (
             build_lora_checkpoint_payload,
             has_lora,
         )
 
         if has_lora(self.video_dit):
-            payload = build_lora_checkpoint_payload(self, step=step)
+            payload = build_lora_checkpoint_payload(
+                self, step=step, state_dict=state_dict
+            )
         else:
+            dit_state = (
+                self.dit.state_dict()
+                if state_dict is None
+                else {
+                    key[4:]: value
+                    for key, value in state_dict.items()
+                    if key.startswith("dit.")
+                }
+            )
             payload = {
-                "dit": self.dit.state_dict(),
+                "dit": dit_state,
                 "step": step,
                 "torch_dtype": str(self.torch_dtype),
                 "backbone_name": self.backbone_name,

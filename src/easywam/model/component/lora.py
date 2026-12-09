@@ -149,7 +149,10 @@ def _find_lora_roots(model: nn.Module) -> dict[str, nn.Module]:
     return roots
 
 
-def lora_model_checkpoint_state(model: nn.Module) -> dict[str, Any]:
+def lora_model_checkpoint_state(
+    model: nn.Module,
+    state_dict: Mapping[str, torch.Tensor] | None = None,
+) -> dict[str, Any]:
     lora_roots = list(_find_lora_roots(model))
     trainable_parameters = {
         name: parameter
@@ -160,7 +163,7 @@ def lora_model_checkpoint_state(model: nn.Module) -> dict[str, Any]:
         raise RuntimeError(
             "Cannot save LoRA checkpoint: model has no trainable parameters."
         )
-    full_state = model.state_dict()
+    full_state = model.state_dict() if state_dict is None else state_dict
     missing = set(trainable_parameters).difference(full_state)
     if missing:
         raise RuntimeError(
@@ -172,10 +175,10 @@ def lora_model_checkpoint_state(model: nn.Module) -> dict[str, Any]:
         for name, tensor in full_state.items()
         if name in trainable_parameters
     }
-    numel = sum(parameter.numel() for parameter in trainable_parameters.values())
+    numel = sum(tensor.numel() for tensor in trainable_state.values())
     source_gib = sum(
-        parameter.numel() * parameter.element_size()
-        for parameter in trainable_parameters.values()
+        tensor.numel() * tensor.element_size()
+        for tensor in trainable_state.values()
     ) / (1024**3)
     logger.info(
         "Prepared filtered trainable state_dict: tensors=%d params=%.6fB size=%.3fGiB",
@@ -194,13 +197,14 @@ def build_lora_checkpoint_payload(
     model: nn.Module,
     *,
     step: int | None,
+    state_dict: Mapping[str, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     payload = {
         "format": LORA_CHECKPOINT_FORMAT,
         "step": step,
         "torch_dtype": str(model.torch_dtype),
         "backbone_name": model.backbone_name,
-        **lora_model_checkpoint_state(model),
+        **lora_model_checkpoint_state(model, state_dict=state_dict),
     }
     model_variant = getattr(model, "model_variant", None)
     if model_variant is not None:

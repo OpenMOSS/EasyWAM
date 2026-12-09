@@ -1,6 +1,4 @@
-import logging
 import json
-import inspect
 import os
 import re
 import shutil
@@ -24,8 +22,7 @@ from torch.optim.lr_scheduler import (
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from easywam.utils.fs import ensure_dir
-from easywam.utils.logging_config import get_logger, setup_logging
+from easywam.utils.logging_config import get_logger
 from easywam.utils.pytorch_utils import set_global_seed, normalize_mixed_precision
 from easywam.utils.samplers import ResumableEpochSampler
 from easywam.utils.video_io import save_mp4
@@ -148,10 +145,15 @@ class EasyWAMTrainer:
         deepspeed_config = (
             deepspeed_plugin.deepspeed_config if deepspeed_plugin is not None else {}
         )
+        self.zero_stage = (
+            int(deepspeed_config.get("zero_optimization", {}).get("stage", 0))
+            if self.is_deepspeed
+            else 0
+        )
         logger.info(
             "Accelerate training: distributed_type=%s zero_stage=%s world_size=%d process_index=%d cfg_mixed_precision=%s accelerator_mixed_precision=%s grad_accum=%d grad_clip=%.4f",
             self.accelerator.distributed_type,
-            deepspeed_config.get("zero_optimization", {}).get("stage", "disabled"),
+            self.zero_stage if self.is_deepspeed else "disabled",
             self.accelerator.num_processes,
             self.accelerator.process_index,
             self.mixed_precision,
@@ -183,6 +185,9 @@ class EasyWAMTrainer:
 
         # Freeze modules before ZeRO builds optimizer state.
         self._apply_dit_only_train_mode(self.model)
+        self._load_resume_weights_before_prepare()
+        if self.zero_stage == 3:
+            self._register_zero3_external_parameters(self.model)
         total_params = _count_parameters(self.model)
         trainable_params_count = _count_parameters(self.model, trainable_only=True)
         if self.accelerator.is_main_process:
@@ -234,11 +239,14 @@ class EasyWAMTrainer:
         self._interval_loss_sums = None
         self._interval_loss_counts = None
 
-        ensure_dir(self.output_dir)
-        ensure_dir(self.checkpoint_root)
-        ensure_dir(self.weights_dir)
-        ensure_dir(self.state_dir)
-        ensure_dir(self.eval_dir)
+        for directory in (
+            self.output_dir,
+            self.checkpoint_root,
+            self.weights_dir,
+            self.state_dir,
+            self.eval_dir,
+        ):
+            Path(directory).mkdir(parents=True, exist_ok=True)
 
         self.model, self.optimizer, self.train_loader, self.scheduler = (
             self.accelerator.prepare(
@@ -488,6 +496,30 @@ class EasyWAMTrainer:
             milestones=[warmup_steps],
         )
 
+    @staticmethod
+    def _register_zero3_external_parameters(model):
+        from deepspeed.zero import register_external_parameter
+
+        for module in model.modules():
+            modulation = getattr(module, "modulation", None)
+            if isinstance(modulation, torch.nn.Parameter):
+                register_external_parameter(model, modulation)
+
+    def _load_resume_weights_before_prepare(self):
+        resume = self.resume
+        if not resume:
+            return
+        resume_path = Path(str(resume))
+        if resume_path.is_dir():
+            return
+        if not resume_path.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
+        logger.info("Loading weight checkpoint only: %s", resume)
+        self.model.load_checkpoint(str(resume_path), optimizer=None)
+        logger.warning(
+            "Loaded .pt weights only; optimizer/scheduler/step were not restored."
+        )
+
     def _resume_or_load_checkpoint(self):
         resume = self.resume
         if not resume:
@@ -496,16 +528,6 @@ class EasyWAMTrainer:
         if resume_path.is_dir():
             logger.info("Resuming full training state from directory: %s", resume)
             self.load_training_state(str(resume_path))
-            return
-        if not resume_path.exists():
-            raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
-        logger.info("Loading weight checkpoint only: %s", resume)
-        self.accelerator.unwrap_model(self.model).load_checkpoint(
-            str(resume_path), optimizer=None
-        )
-        logger.warning(
-            "Loaded .pt weights only; optimizer/scheduler/step were not restored under ZeRO2."
-        )
 
     def _set_dit_only_train_mode(self):
         logger.info("Setting DiT to train mode and freezing other model components.")
@@ -562,11 +584,22 @@ class EasyWAMTrainer:
         result["action_horizon"] = action_horizon
         return result
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def evaluate(self):
         if self.val_dataset is None:
             return None
 
+        if self.zero_stage == 3:
+            from deepspeed.zero import unwrap_model_for_generation
+
+            eval_ctx = unwrap_model_for_generation(self.model)
+        else:
+            eval_ctx = nullcontext()
+
+        with eval_ctx:
+            return self._evaluate_impl()
+
+    def _evaluate_impl(self):
         model = self.accelerator.unwrap_model(self.model)
         was_dit_training = model.dit.training
         model.eval()
@@ -811,17 +844,16 @@ class EasyWAMTrainer:
         save_mp4(stitched_frames, video_path, fps=8)
         return video_path
 
-    def _save_weights_checkpoint(self, step_tag: str):
+    def _save_weights_checkpoint(self, step_tag: str, state_dict=None):
         model = self.accelerator.unwrap_model(self.model)
         ckpt_path = os.path.join(self.weights_dir, f"{step_tag}.pt")
         temporary_path = f"{ckpt_path}.tmp"
         started_at = time.perf_counter()
         logger.info("[ckpt] saving weights: %s", ckpt_path)
-        model.save_checkpoint(
-            temporary_path,
-            optimizer=None,
-            step=self.global_step,
-        )
+        save_kwargs = {"optimizer": None, "step": self.global_step}
+        if state_dict is not None:
+            save_kwargs["state_dict"] = state_dict
+        model.save_checkpoint(temporary_path, **save_kwargs)
         os.replace(temporary_path, ckpt_path)
         size_gib = os.path.getsize(ckpt_path) / (1024**3)
         logger.info(
@@ -882,13 +914,22 @@ class EasyWAMTrainer:
         step_tag = f"step_{self.global_step:06d}"
 
         self.accelerator.wait_for_everyone()
+        consolidated_state = (
+            self.accelerator.get_state_dict(self.model)
+            if self.zero_stage == 3
+            else None
+        )
         ckpt_path = None
         if self.accelerator.is_main_process:
-            ckpt_path = self._save_weights_checkpoint(step_tag=step_tag)
+            ckpt_path = self._save_weights_checkpoint(
+                step_tag=step_tag,
+                state_dict=consolidated_state,
+            )
+        del consolidated_state
         self.accelerator.wait_for_everyone()
 
         state_path = os.path.join(self.state_dir, step_tag)
-        ensure_dir(state_path)
+        Path(state_path).mkdir(parents=True, exist_ok=True)
         state_started_at = time.perf_counter()
         if self.accelerator.is_main_process:
             logger.info("[ckpt] saving distributed state: %s", state_path)
@@ -1036,11 +1077,6 @@ class EasyWAMTrainer:
 
     def train(self):
         self._set_dit_only_train_mode()
-
-        if self.max_steps is None:
-            raise ValueError(
-                "`max_steps` must be set before entering the while-step training loop."
-            )
 
         logger.info("Starting training with max_steps=%d.", self.max_steps)
         data_iter = iter(self.train_loader)
@@ -1244,11 +1280,3 @@ class EasyWAMTrainer:
                     return
 
         progress_bar.close()
-        ckpt_info = self.save_checkpoint()
-        if self.accelerator.is_main_process:
-            logger.info(
-                "[done] training finished step=%d weights=%s state=%s",
-                self.global_step,
-                ckpt_info["weights_path"],
-                ckpt_info["state_path"],
-            )

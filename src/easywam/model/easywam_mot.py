@@ -1403,7 +1403,7 @@ class EasyWAMMoT(torch.nn.Module):
             rand_device=rand_device,
         )
 
-    def save_checkpoint(self, path, optimizer=None, step=None):
+    def save_checkpoint(self, path, optimizer=None, step=None, state_dict=None):
         from .component.lora import (
             build_lora_checkpoint_payload,
             has_lora,
@@ -1411,17 +1411,36 @@ class EasyWAMMoT(torch.nn.Module):
 
         is_lora_model = has_lora(self.video_dit)
         if is_lora_model:
-            payload = build_lora_checkpoint_payload(self, step=step)
+            payload = build_lora_checkpoint_payload(
+                self, step=step, state_dict=state_dict
+            )
         else:
+            mot_state = (
+                self.mot.state_dict()
+                if state_dict is None
+                else {
+                    key[4:]: value
+                    for key, value in state_dict.items()
+                    if key.startswith("mot.")
+                }
+            )
             payload = {
-                "mot": self.mot.state_dict(),
+                "mot": mot_state,
                 "step": step,
                 "torch_dtype": str(self.torch_dtype),
                 "backbone_name": self.backbone_name,
                 "model_variant": self.model_variant,
             }
         if self.state_encoder is not None and not is_lora_model:
-            payload["state_encoder"] = self.state_encoder.state_dict()
+            payload["state_encoder"] = (
+                self.state_encoder.state_dict()
+                if state_dict is None
+                else {
+                    key[14:]: value
+                    for key, value in state_dict.items()
+                    if key.startswith("state_encoder.")
+                }
+            )
         payload["state_position"] = self.state_position
         payload["action_config"] = policy_action_config(self)
         if endpoint.enabled(self):

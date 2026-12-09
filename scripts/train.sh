@@ -3,6 +3,19 @@ set -euo pipefail
 export PYTHONUNBUFFERED=1
 
 EXTRA_ARGS=("$@")
+ZERO_STAGE="${ZERO_STAGE:-2}"
+case "${ZERO_STAGE}" in
+  1) ACCELERATE_CONFIG="scripts/accelerate_configs/accelerate_zero1_ds.yaml" ;;
+  2) ACCELERATE_CONFIG="scripts/accelerate_configs/accelerate_zero2_ds.yaml" ;;
+  2_offload) ACCELERATE_CONFIG="scripts/accelerate_configs/accelerate_zero2_offload_ds.yaml" ;;
+  3) ACCELERATE_CONFIG="scripts/accelerate_configs/accelerate_zero3_ds.yaml" ;;
+  3_offload) ACCELERATE_CONFIG="scripts/accelerate_configs/accelerate_zero3_offload_ds.yaml" ;;
+  *)
+    echo "[launch] ZERO_STAGE must be one of: 1, 2, 2_offload, 3, 3_offload (got: ${ZERO_STAGE})" >&2
+    exit 2
+    ;;
+esac
+
 NPROC_PER_NODE="${NPROC_PER_NODE:-${PET_NPROC_PER_NODE:-8}}"
 NUM_MACHINES="${NNODES:-${PET_NNODES:-1}}"
 MACHINE_RANK="${NODE_RANK:-${PET_NODE_RANK:-0}}"
@@ -38,14 +51,17 @@ if ! [[ "${MAIN_PROCESS_PORT}" =~ ^[0-9]+$ ]] || (( MAIN_PROCESS_PORT < 1 || MAI
 fi
 
 TASK_BASENAME="train"
+TRAIN_OUTPUT_DIR=""
 for arg in "${EXTRA_ARGS[@]}"; do
   if [[ "${arg}" == task=* ]]; then
     TASK_BASENAME="${arg#task=}"
     TASK_BASENAME="${TASK_BASENAME%.yaml}"
+  elif [[ "${arg}" == output_dir=* ]]; then
+    TRAIN_OUTPUT_DIR="${arg#output_dir=}"
   fi
 done
 
-TRAIN_OUTPUT_DIR="./runs/${TASK_BASENAME}/${RUN_ID}"
+TRAIN_OUTPUT_DIR="${TRAIN_OUTPUT_DIR:-./runs/${TASK_BASENAME}/${RUN_ID}}"
 mkdir -p "${TRAIN_OUTPUT_DIR}"
 if (( NUM_MACHINES > 1 )); then
   TRAIN_LOG_PATH="${TRAIN_OUTPUT_DIR}/train_node_${MACHINE_RANK}.log"
@@ -54,10 +70,10 @@ else
 fi
 exec > >(tee -a "${TRAIN_LOG_PATH}") 2>&1
 
-echo "[launch] nproc_per_node=${NPROC_PER_NODE} num_processes=${GLOBAL_NUM_PROCESSES} num_machines=${NUM_MACHINES} machine_rank=${MACHINE_RANK} run_id=${RUN_ID}"
+echo "[launch] zero_stage=${ZERO_STAGE} nproc_per_node=${NPROC_PER_NODE} num_processes=${GLOBAL_NUM_PROCESSES} num_machines=${NUM_MACHINES} machine_rank=${MACHINE_RANK} run_id=${RUN_ID}"
 
 accelerate launch \
-  --config_file scripts/accelerate_configs/accelerate_zero1_ds.yaml \
+  --config_file "${ACCELERATE_CONFIG}" \
   --num_processes "${GLOBAL_NUM_PROCESSES}" \
   --num_machines "${NUM_MACHINES}" \
   --machine_rank "${MACHINE_RANK}" \
