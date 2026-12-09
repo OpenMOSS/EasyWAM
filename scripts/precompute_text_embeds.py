@@ -12,8 +12,8 @@ import torch.distributed as dist
 from omegaconf import DictConfig, ListConfig
 from tqdm import tqdm
 
-from easywam.data.lerobot.robot_video_dataset import DEFAULT_PROMPT
-from easywam.data.lerobot.lerobot.datasets.utils import load_info
+from easywam.data.lerobot.prompts import DEFAULT_PROMPT
+from easywam.data.lerobot.lerobot.datasets.utils import load_info, load_tasks
 from easywam.data.lerobot.text_embedding_cache import (
     build_text_embedding_payload,
     load_text_embedding_cache,
@@ -83,9 +83,12 @@ def _collect_dataset_settings(data_cfg: DictConfig):
                 "(this node defines `dataset_dirs`)."
             )
 
+        seen_dirs: set[str] = {str(Path(d).expanduser().resolve()) for d in dataset_dirs}
         for ds in raw_dirs:
             ds_str = str(ds)
-            if ds_str not in dataset_dirs:
+            resolved = str(Path(ds_str).expanduser().resolve())
+            if resolved not in seen_dirs:
+                seen_dirs.add(resolved)
                 dataset_dirs.append(ds_str)
 
         cache_dir_path = Path(str(cache_dir)).expanduser()
@@ -106,6 +109,8 @@ def _collect_dataset_settings(data_cfg: DictConfig):
 
 
 def _resolve_context_len(context_lens: set[int]) -> int:
+    if not context_lens:
+        raise ValueError("Missing `context_len` in data config.")
     if len(context_lens) != 1:
         raise ValueError(
             f"Found multiple context_len values in data config: {sorted(context_lens)}. "
@@ -231,7 +236,7 @@ def _cache_payload(
     )
 
 
-@hydra.main(config_path="../configs", config_name="train", version_base="1.3")
+@hydra.main(config_path="../configs", config_name="train", version_base=None)
 def main(cfg: DictConfig):
     setup_logging(log_level=logging.INFO)
 
@@ -343,7 +348,7 @@ def main(cfg: DictConfig):
     if invalid_global:
         if is_distributed:
             dist.destroy_process_group()
-        raise ValueError("Invalid existing text embeddings. Regenerate them with overwrite=true.")
+        raise ValueError("Invalid existing text embeddings. Regenerate them with +overwrite=true.")
     if (not is_distributed) or rank == 0:
         logger.info(
             "Per-prompt cache: required=%d cached=%d to_encode=%d overwrite=%s",

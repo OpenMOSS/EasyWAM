@@ -1,11 +1,10 @@
-from typing import Dict, List, Callable, Optional
+from typing import Callable, Dict, Optional
 import os
 import random
-import collections
 
+import numpy as np
 import torch
 import torch.distributed as dist
-import numpy as np
 
 
 def normalize_mixed_precision(mixed_precision: str) -> str:
@@ -55,11 +54,11 @@ def worker_init_function(worker_id: int) -> None:
     process_seed = torch.initial_seed()
     global_rank = _resolve_global_rank()
     base_seed = process_seed - worker_id
-    
+
     seed_seq = np.random.SeedSequence([base_seed, worker_id, global_rank])
     np.random.seed(seed_seq.generate_state(4))
-    
-    torch_seed_seq, random_seed_seq, tf_seed_seq = seed_seq.spawn(3)
+
+    torch_seed_seq, random_seed_seq = seed_seq.spawn(2)
     torch.manual_seed(torch_seed_seq.generate_state(1, dtype=np.uint64)[0])
 
     random_seed = (random_seed_seq.generate_state(2, dtype=np.uint64).astype(list) * [1 << 64, 1]).sum()
@@ -67,10 +66,10 @@ def worker_init_function(worker_id: int) -> None:
 
 
 def dict_apply(
-        x: Dict[str, torch.Tensor], 
-        func: Callable[[torch.Tensor], torch.Tensor]
-        ) -> Dict[str, torch.Tensor]:
-    result = dict()
+    x: Dict[str, torch.Tensor],
+    func: Callable[[torch.Tensor], torch.Tensor],
+) -> Dict[str, torch.Tensor]:
+    result = {}
     for key, value in x.items():
         if isinstance(value, dict):
             result[key] = dict_apply(value, func)
@@ -78,45 +77,6 @@ def dict_apply(
             result[key] = func(value)
     return result
 
-
-def dict_to_array(x):
-    data = np.concatenate([item for _, item in x.items()], axis=-1)
-    return data
-
-
-def pad_remaining_dims(x, target):
-    assert x.shape == target.shape[:len(x.shape)]
-    return x.reshape(x.shape + (1,)*(len(target.shape) - len(x.shape)))
-
-
-def dict_apply_split(
-        x: Dict[str, torch.Tensor], 
-        split_func: Callable[[torch.Tensor], Dict[str, torch.Tensor]]
-        ) -> Dict[str, torch.Tensor]:
-    results = collections.defaultdict(dict)
-    for key, value in x.items():
-        result = split_func(value)
-        for k, v in result.items():
-            results[k][key] = v
-    return results
-
-
-def dict_apply_reduce(
-        x: List[Dict[str, torch.Tensor]],
-        reduce_func: Callable[[List[torch.Tensor]], torch.Tensor]
-        ) -> Dict[str, torch.Tensor]:
-    result = dict()
-    for key in x[0].keys():
-        result[key] = reduce_func([x_[key] for x_ in x])
-    return result
-
-
-def optimizer_to(optimizer, device):
-    for state in optimizer.state.values():
-        for k, v in state.items():
-            if isinstance(v, torch.Tensor):
-                state[k] = v.to(device=device)
-    return optimizer
 
 def is_rank0() -> bool:
     if dist is not None and dist.is_available() and dist.is_initialized():

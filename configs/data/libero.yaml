@@ -25,7 +25,6 @@ train:
   global_sample_stride: 1
   action_video_freq_ratio: 4 # 32 action, 9 video frames
   video_size: [224, 448] # final resize video
-  camera_key: null
   val_set_proportion: 0.0
   is_training_set: true
   skip_padding_as_possible: false
@@ -33,7 +32,6 @@ train:
   processor:
     _target_: easywam.data.lerobot.processors.wam_processor.WAMProcessor
     shape_meta: ${data.train.shape_meta}
-    num_obs_steps: ${data.train.num_frames}
     num_output_cameras: 2
     action_output_dim: 7 # eef_pose (6) + gripper (1)
     proprio_output_dim: 8 # eef_pose (6) + gripper (2)

@@ -30,7 +30,6 @@ train:
   global_sample_stride: 1
   action_video_freq_ratio: 4 # 32 actions and 9 video frames at 20 Hz
   video_size: [256, 768]
-  camera_key: null
   val_set_proportion: 0.0
   is_training_set: true
   pretrained_norm_stats: null
@@ -39,7 +38,6 @@ train:
   processor:
     _target_: easywam.data.lerobot.processors.wam_processor.WAMProcessor
     shape_meta: ${data.train.shape_meta}
-    num_obs_steps: ${data.train.num_frames}
     num_output_cameras: 3
     action_output_dim: 12
     proprio_output_dim: 16

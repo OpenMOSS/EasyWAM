@@ -2,16 +2,10 @@ from typing import Dict, Any, Optional, List
 from collections.abc import Mapping
 
 import torch
-import numpy as np
-from copy import deepcopy
 from ..utils.normalizer import LinearNormalizer, NormMode
-from easywam.utils.pytorch_utils import dict_apply
-from easywam.utils.logging_config import get_logger
-from .base_processor import BaseProcessor
 
-logger = get_logger(__name__)
 
-class WAMProcessor(BaseProcessor):
+class WAMProcessor:
     def camera_views(
         self, pixel_values: torch.Tensor | list[torch.Tensor]
     ) -> tuple[torch.Tensor, ...] | list[torch.Tensor]:
@@ -20,40 +14,24 @@ class WAMProcessor(BaseProcessor):
     def __init__(
         self,
         shape_meta: Dict[str, Any],
-        num_obs_steps: int,
-        num_output_cameras: int, 
+        num_output_cameras: int,
         action_output_dim: int,
         proprio_output_dim: int,
-
-        action_state_transforms: Optional[List[Any]], 
-
+        action_state_transforms: Optional[List[Any]],
         use_stepwise_action_norm: bool,
         norm_default_mode: NormMode,
-        norm_exception_mode: Dict[str, Dict[str, NormMode]], 
-
-        action_state_merger, 
-
+        norm_exception_mode: Dict[str, Dict[str, NormMode]],
+        action_state_merger,
         train_transforms: Dict[str, List[Any]] | None,
-        val_transforms: Dict[str, List[Any]] | None, 
-
-        drop_high_level_prob: float = 1.0,
-        use_zh_instruction: bool = False,
-
-        tokenizer: Optional[Any] = None,
+        val_transforms: Dict[str, List[Any]] | None,
         delta_action_dim_mask: Optional[Dict[str, List[bool]]] = None,
         stack_images: bool = True,
-        include_gt_action: bool = True,
     ):
         self.stack_images = bool(stack_images)
-        self.include_gt_action = bool(include_gt_action)
         self.shape_meta = shape_meta
-        self.num_obs_steps = num_obs_steps
         self.num_output_cameras = num_output_cameras
         self.action_output_dim = action_output_dim
         self.proprio_output_dim = proprio_output_dim
-
-        self.drop_high_level_prob = drop_high_level_prob
-        self.use_zh_instruction = use_zh_instruction
 
         image_keys = [meta["key"] for meta in shape_meta["images"]]
         self.train_transforms = (
@@ -76,7 +54,6 @@ class WAMProcessor(BaseProcessor):
         self.norm_exception_mode = norm_exception_mode
         self._normalizer = None
 
-        self.tokenizer = tokenizer
         if delta_action_dim_mask is None:
             self.delta_action_dim_mask = None
         else:
@@ -128,64 +105,46 @@ class WAMProcessor(BaseProcessor):
             stats=dataset_stats,
         )
 
-    def augment_instruction(self, data: Dict[str, str]) -> str:
-        """Choose the instruction language and optional high-level task."""
-        if "coarse_task" in data:
-            high_level_instruction = data["coarse_task"]
-        else:
-            high_level_instruction = ""
-        if "task" not in data:
-            return f"[high] {high_level_instruction}"
-
-        low_level_instruction = data["task"]
-        # Galaxea lerobot use @ to split Chinese and English instruction
-        if "@" in low_level_instruction:
-            zh, eng = low_level_instruction.split("@")
-            low_level_instruction = zh if self.use_zh_instruction else eng
-
-        if np.random.rand() < self.drop_high_level_prob:
-            instruction = low_level_instruction
-        else: 
-            instruction = f"[High]: {high_level_instruction}, [Low]: {low_level_instruction}"
-        
-        return instruction
-
     def action_state_transform(self, batch):
         if "action" in batch:
             for meta in self.shape_meta["action"]:
                 k, meta_shape = meta["key"], meta["raw_shape"]
                 actual_shape = batch["action"][k].shape[-1]
-                assert actual_shape == meta_shape, \
+                assert actual_shape == meta_shape, (
                     f"Action key {k} actual raw shape {actual_shape} mismatch with meta raw shape {meta_shape}."
-                    
+                )
+
         for meta in self.shape_meta["state"]:
             k, meta_shape = meta["key"], meta["raw_shape"]
             actual_shape = batch["state"][k].shape[-1]
-            assert actual_shape == meta_shape, \
+            assert actual_shape == meta_shape, (
                 f"State key {k} actual raw shape {actual_shape} mismatch with meta raw shape {meta_shape}."
-        
-        if self.action_state_transforms is not None: 
+            )
+
+        if self.action_state_transforms is not None:
             for trans in self.action_state_transforms:
                 batch = trans.forward(batch)
-        
+
         if "action" in batch:
             for meta in self.shape_meta["action"]:
                 k, meta_shape = meta["key"], meta["shape"]
                 actual_shape = batch["action"][k].shape[-1]
-                assert actual_shape == meta_shape, \
+                assert actual_shape == meta_shape, (
                     f"Action key {k} actual transformed shape {actual_shape} mismatch with meta shape {meta_shape}."
-        
+                )
+
         for meta in self.shape_meta["state"]:
             k, meta_shape = meta["key"], meta["shape"]
             actual_shape = batch["state"][k].shape[-1]
-            assert actual_shape == meta_shape, \
-                f"State key {k} actual transformed shape {actual_shape} mismatch with meta raw shape {meta_shape}."
-        
+            assert actual_shape == meta_shape, (
+                f"State key {k} actual transformed shape {actual_shape} mismatch with meta shape {meta_shape}."
+            )
+
         return batch
 
     def preprocess(self, data: Dict[str, Any]) -> Dict[str, Any]:
         sample = {}
-        sample["instruction"] = self.augment_instruction(data)
+        sample["instruction"] = data["task"]
         sample["image_is_pad"] = data["image_is_pad"]
         if sample["image_is_pad"].ndim != 1:
             raise ValueError(
@@ -199,25 +158,26 @@ class WAMProcessor(BaseProcessor):
             key, shape = meta["key"], meta["shape"]
             image = data["images"][key]
             assert image.ndim == 4, f"Expected 4 dimensions (num_image_steps, C, H, W), got shape {image.shape}"
-            
+
             transforms = self.train_transforms if self.is_train else self.val_transforms
             for trans in transforms[key]:
                 image = trans(image)
-            
+
             meta_shape = [num_image_steps] + shape
-            assert image.shape == meta_shape, \
+            assert image.shape == meta_shape, (
                 f"Expected shape {meta_shape}, got {image.shape} after transforms for key {key}"
+            )
 
             processed_images.append(image)
         if self.num_output_cameras != len(processed_images):
             if self.num_output_cameras < len(processed_images):
                 processed_images = processed_images[:self.num_output_cameras]
             else:
-                processed_images.extend(torch.zeros_like(processed_images[0]) for _ in range(self.num_output_cameras - len(processed_images)))
+                processed_images.extend(
+                    torch.zeros_like(processed_images[0])
+                    for _ in range(self.num_output_cameras - len(processed_images))
+                )
         sample["pixel_values"] = torch.stack(processed_images, dim=0) if self.stack_images else processed_images
-
-        if self.include_gt_action and not self.is_train and "action" in data:
-            sample["gt_action"] = deepcopy(data["action"])
 
         if "action" in data and self.delta_action_dim_mask is not None:
             action_is_pad = torch.as_tensor(data["action_is_pad"], dtype=torch.bool)
@@ -244,16 +204,3 @@ class WAMProcessor(BaseProcessor):
         sample["idx"] = data["idx"]
 
         return sample
-
-    def postprocess(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        assert "action" in data, "Action is required in postprocess"
-        data["state"] = data.pop("proprio")
-        data = self.action_state_merger.backward(data)
-        data = self.normalizer.backward(data)
-        if self.action_state_transforms is not None:
-            for trans in reversed(self.action_state_transforms):
-                data = trans.backward(data)
-
-        start_obs_step = self.num_obs_steps - 1
-        data["action"] = dict_apply(data["action"], lambda x: x[:, start_obs_step:, :])
-        return data

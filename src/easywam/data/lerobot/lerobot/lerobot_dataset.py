@@ -1,4 +1,3 @@
-import contextlib
 import copy
 from bisect import bisect_right
 from functools import partial
@@ -10,27 +9,18 @@ import datasets
 import torch
 import torch.utils
 from datasets import load_dataset
-from huggingface_hub import HfApi, snapshot_download
-from huggingface_hub.constants import REPOCARD_NAME
-from huggingface_hub.errors import RevisionNotFoundError
 
 from ..constants import HF_LEROBOT_HOME
 from ..resources import shared_resource
-from .datasets.compute_stats import aggregate_stats
 from .datasets.utils import (
-    check_delta_timestamps,
-    create_lerobot_dataset_card,
     get_delta_indices,
     get_episode_data_index,
-    get_hf_features_from_features,
     hf_transform_to_torch,
     load_episodes,
     load_info,
-    load_stats,
     load_tasks,
 )
 from .datasets.video_utils import (
-    VideoFrame,
     decode_video_frames,
     get_safe_default_codec,
 )
@@ -44,23 +34,11 @@ class LeRobotDatasetMetadata:
         repo_id: str,
         root: str | Path | None = None,
         revision: str | None = None,
-        force_cache_sync: bool = False,
     ):
         self.repo_id = repo_id
         self.revision = revision if revision else CODEBASE_VERSION
-        self._local_only = root is not None
         self.root = Path(root) if root is not None else HF_LEROBOT_HOME / repo_id
-
-        try:
-            if force_cache_sync:
-                raise FileNotFoundError
-            self.load_metadata()
-        except (FileNotFoundError, NotADirectoryError):
-            if self._local_only:
-                raise
-            (self.root / "meta").mkdir(exist_ok=True, parents=True)
-            self.pull_from_repo(allow_patterns="meta/")
-            self.load_metadata()
+        self.load_metadata()
 
     def load_metadata(self):
         self.info = load_info(self.root)
@@ -76,7 +54,6 @@ class LeRobotDatasetMetadata:
         else:
             self.tasks, self.task_to_task_index = {}, {}
         self.episodes = load_episodes(self.root)
-        self.stats = load_stats(self.root)
         for episode_index, episode in self.episodes.items():
             for video_key in self.video_keys:
                 required_video_fields = (
@@ -90,20 +67,6 @@ class LeRobotDatasetMetadata:
                     raise ValueError(
                         f"LeRobot v3 episode {episode_index} is missing video metadata: {missing}"
                     )
-
-    def pull_from_repo(
-        self,
-        allow_patterns: list[str] | str | None = None,
-        ignore_patterns: list[str] | str | None = None,
-    ) -> None:
-        snapshot_download(
-            self.repo_id,
-            repo_type="dataset",
-            revision=self.revision,
-            local_dir=self.root,
-            allow_patterns=allow_patterns,
-            ignore_patterns=ignore_patterns,
-        )
 
     def get_data_file_path(self, ep_index: int) -> Path:
         episode = self.episodes[ep_index]
@@ -206,14 +169,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
         delta_timestamps: dict[list[float]] | None = None,
         tolerance_s: float = 1e-4,
         revision: str | None = None,
-        force_cache_sync: bool = False,
-        download_videos: bool = True,
         video_backend: str | None = None,
         image_output_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         self.repo_id = repo_id
-        self._local_only = root is not None
         self.root = Path(root) if root else HF_LEROBOT_HOME / repo_id
         self.image_transforms = image_transforms
         self.delta_timestamps = delta_timestamps
@@ -222,16 +182,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.revision = revision if revision else CODEBASE_VERSION
         self.video_backend = video_backend if video_backend else get_safe_default_codec()
         self.image_output_dtype = image_output_dtype
-        self._force_cache_sync = force_cache_sync
         self.delta_indices = None
-        self.during_training = True
-
-        self.root.mkdir(exist_ok=True, parents=True)
 
         self.meta = shared_resource(
             ("metadata", str(self.root.resolve()), self.revision),
-            lambda: LeRobotDatasetMetadata(self.repo_id, self.root, self.revision, force_cache_sync=force_cache_sync),
-            refresh=force_cache_sync,
+            lambda: LeRobotDatasetMetadata(self.repo_id, self.root, self.revision),
         )
         self._configure_row_format()
         self._selected_episode_ids = (
@@ -243,17 +198,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 f"Requested episodes are absent from {self.root}: {sorted(missing_episodes)}"
             )
 
-        try:
-            if force_cache_sync:
-                raise FileNotFoundError
-            assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
-            self.hf_dataset = self.load_hf_dataset()
-        except (AssertionError, FileNotFoundError, NotADirectoryError):
-            if self._local_only:
-                raise
-            self.revision = CODEBASE_VERSION
-            self.download_episodes(download_videos)
-            self.hf_dataset = self.load_hf_dataset()
+        assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
+        self.hf_dataset = self.load_hf_dataset()
 
         self.episode_data_index = get_episode_data_index(
             self.meta.episodes, self._selected_episode_ids
@@ -262,85 +208,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         if self.delta_timestamps is not None:
             self.delta_indices = get_delta_indices(self.delta_timestamps, self.fps)
-
-    def push_to_hub(
-        self,
-        branch: str | None = None,
-        tags: list | None = None,
-        license: str | None = "apache-2.0",
-        tag_version: bool = True,
-        push_videos: bool = True,
-        private: bool = False,
-        allow_patterns: list[str] | str | None = None,
-        upload_large_folder: bool = False,
-        **card_kwargs,
-    ) -> None:
-        ignore_patterns = ["images/"]
-        if not push_videos:
-            ignore_patterns.append("videos/")
-
-        hub_api = HfApi()
-        hub_api.create_repo(
-            repo_id=self.repo_id,
-            private=private,
-            repo_type="dataset",
-            exist_ok=True,
-        )
-        if branch:
-            hub_api.create_branch(
-                repo_id=self.repo_id,
-                branch=branch,
-                revision=self.revision,
-                repo_type="dataset",
-                exist_ok=True,
-            )
-
-        upload_kwargs = {
-            "repo_id": self.repo_id,
-            "folder_path": self.root,
-            "repo_type": "dataset",
-            "revision": branch,
-            "allow_patterns": allow_patterns,
-            "ignore_patterns": ignore_patterns,
-        }
-        if upload_large_folder:
-            hub_api.upload_large_folder(**upload_kwargs)
-        else:
-            hub_api.upload_folder(**upload_kwargs)
-
-        if not hub_api.file_exists(self.repo_id, REPOCARD_NAME, repo_type="dataset", revision=branch):
-            card = create_lerobot_dataset_card(
-                tags=tags, dataset_info=self.meta.info, license=license, **card_kwargs
-            )
-            card.push_to_hub(repo_id=self.repo_id, repo_type="dataset", revision=branch)
-
-        if tag_version:
-            version_tag = self.meta.info["codebase_version"]
-            with contextlib.suppress(RevisionNotFoundError):
-                hub_api.delete_tag(self.repo_id, tag=version_tag, repo_type="dataset")
-            hub_api.create_tag(self.repo_id, tag=version_tag, revision=branch, repo_type="dataset")
-
-    def pull_from_repo(
-        self,
-        allow_patterns: list[str] | str | None = None,
-        ignore_patterns: list[str] | str | None = None,
-    ) -> None:
-        snapshot_download(
-            self.repo_id,
-            repo_type="dataset",
-            revision=self.revision,
-            local_dir=self.root,
-            allow_patterns=allow_patterns,
-            ignore_patterns=ignore_patterns,
-        )
-
-    def download_episodes(self, download_videos: bool = True) -> None:
-        files = None
-        ignore_patterns = None if download_videos else "videos/"
-        if self.episodes is not None:
-            files = self.get_episodes_file_paths()
-
-        self.pull_from_repo(allow_patterns=files, ignore_patterns=ignore_patterns)
 
     def get_episodes_file_paths(self) -> list[Path]:
         episodes = self._selected_episode_ids
@@ -362,7 +229,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         hf_dataset = shared_resource(
             ("frames", str(self.root.resolve()), self.revision),
             lambda: load_dataset("parquet", data_files=files, split="train"),
-            refresh=self._force_cache_sync,
         )
         if len(hf_dataset) != self.meta.total_frames:
             raise ValueError(
@@ -462,33 +328,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
             self._gather_indices = partial(torch.tensor, dtype=torch.long)
             self._take_rows = self._take_tensor_rows
 
-    def _get_query_timestamps(self, current_ts, query_indices=None):
-        result, fetched = {}, {}
-        for key in self.meta.video_keys:
-            if query_indices is not None and key in query_indices:
-                indices = tuple(query_indices[key])
-                if indices not in fetched:
-                    batch = self.hf_dataset[self._to_storage_indices(indices)]
-                    fetched[indices] = self._as_tensor(batch["timestamp"]).tolist()
-                result[key] = fetched[indices]
-            else:
-                result[key] = [current_ts]
-        return result
-
-    def _query_hf_dataset(self, query_indices):
-        return self._query_hf_dataset_fast(query_indices)
-
-    def _query_hf_dataset_fast(self, query_indices):
-        result, fetched = {}, {}
-        for key, indices in query_indices.items():
-            if key in self.meta.video_keys or ("images" in key and not self.during_training):
-                continue
-            window = tuple(indices)
-            if window not in fetched:
-                fetched[window] = self.hf_dataset[self._to_storage_indices(window)]
-            result[key] = self._as_tensor(fetched[window][key])
-        return result
-
     def _read_sample_rows(self, idx, query_indices):
         # Read the union once; gather each window back in its original order,
         # including repeated boundary frames used for padding.
@@ -507,7 +346,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 if window not in timestamp_windows:
                     timestamp_windows[window] = self._take_rows(batch["timestamp"], gathers[window]).tolist()
                 timestamps[key] = timestamp_windows[window]
-            elif not ("images" in key and not self.during_training):
+            else:
                 result[key] = self._take_rows(batch[key], gathers[window])
         return row, result, timestamps
 
@@ -537,11 +376,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         return item
 
-    def _add_padding_keys(self, item: dict, padding: dict[str, list[bool]]) -> dict:
-        for key, val in padding.items():
-            item[key] = torch.BoolTensor(val)
-        return item
-
     def __len__(self):
         return self.num_frames
 
@@ -549,7 +383,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if idx < 0:
             idx += self.num_frames
         episode_position = self._get_local_episode_position(idx)
-        query_indices, query_timestamps = {}, None
+        query_indices = {}
         if self.delta_indices is not None:
             query_indices, padding = self._get_query_indices(idx, episode_position)
         else:
@@ -560,7 +394,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if ep_idx != expected_ep_idx:
             raise ValueError(f"LeRobot episode metadata/data mismatch at logical index {idx}: expected episode {expected_ep_idx}, got {ep_idx}")
         item = {**item, **padding, **query_result}
-        if self.meta.video_keys and self.during_training:
+        if self.meta.video_keys:
             current_ts = item["timestamp"].item()
             for key in self.meta.video_keys:
                 query_timestamps.setdefault(key, [current_ts])
@@ -568,8 +402,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             item = {**video_frames, **item}
 
         if self.image_transforms is not None:
-            image_keys = self.meta.camera_keys
-            for cam in image_keys:
+            for cam in self.meta.camera_keys:
                 item[cam] = self.image_transforms(item[cam])
 
         if "task_index" not in item:
@@ -578,18 +411,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if task_idx not in self.meta.tasks:
             raise ValueError(f"Unknown task_index {task_idx} in episode {ep_idx}")
         item["task"] = self.meta.tasks[task_idx]
-        if "coarse_task_index" in item:
-            coarse_task_index = item["coarse_task_index"].item()
-            item["coarse_task"] = self.meta.tasks[coarse_task_index]
-
-        if "operating_hand_index" in item:
-            operating_hand_index = item["operating_hand_index"].item()
-            item["operating_hand"] = self.meta.tasks[operating_hand_index]
-        
-        if "atomic_task_index" in item and item["atomic_task_index"] is not None:
-            atomic_task_index = item["atomic_task_index"].item()
-            item["subtask"] = self.meta.tasks[int(atomic_task_index)]
-            
         return item
 
     def __repr__(self):
@@ -631,7 +452,6 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
                 image_transforms=image_transforms,
                 delta_timestamps=delta_timestamps,
                 tolerance_s=self.tolerances_s[ds_name],
-                download_videos=download_videos,
                 video_backend=video_backend,
                 image_output_dtype=image_output_dtype,
             )
@@ -657,50 +477,6 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
 
         self.image_transforms = image_transforms
         self.delta_timestamps = delta_timestamps
-        self.stats = aggregate_stats([dataset.meta.stats for dataset in self._datasets])
-
-    def set_during_training(self, during_training: bool):
-        for dataset in self._datasets:
-            dataset.during_training = during_training
-
-    @property
-    def repo_id_to_index(self):
-        return {repo_id: i for i, repo_id in enumerate(self.ds_names)}
-
-    @property
-    def repo_index_to_id(self):
-        return {v: k for k, v in self.repo_id_to_index}
-
-    @property
-    def fps(self) -> int:
-        return self._datasets[0].meta.info["fps"]
-
-    @property
-    def video(self) -> bool:
-        return self._datasets[0].meta.info.get("video", False)
-
-    @property
-    def features(self) -> datasets.Features:
-        features = {}
-        for dataset in self._datasets:
-            features.update({k: v for k, v in dataset.hf_features.items() if k not in self.disabled_features})
-        return features
-
-    @property
-    def camera_keys(self) -> list[str]:
-        keys = []
-        for key, feats in self.features.items():
-            if isinstance(feats, (datasets.Image, VideoFrame)):
-                keys.append(key)
-        return keys
-
-    @property
-    def video_frame_keys(self) -> list[str]:
-        video_frame_keys = []
-        for key, feats in self.features.items():
-            if isinstance(feats, VideoFrame):
-                video_frame_keys.append(key)
-        return video_frame_keys
 
     @property
     def num_frames(self) -> int:
@@ -710,10 +486,6 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
     def num_episodes(self) -> int:
         return sum(d.num_episodes for d in self._datasets)
 
-    @property
-    def tolerance_s(self) -> float:
-        return 1 / self.fps - 1e-4
-    
     def get_episode_data(self, episode_idx: int) -> dict:
         for dataset in self._datasets:
             if episode_idx < dataset.num_episodes:
@@ -752,10 +524,5 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
             f"  Dataset Names: '{self.ds_names}',\n"
             f"  Number of Samples: {self.num_frames},\n"
             f"  Number of Episodes: {self.num_episodes},\n"
-            f"  Type: {'video (.mp4)' if self.video else 'image (.png)'},\n"
-            f"  Recorded Frames per Second: {self.fps},\n"
-            f"  Camera Keys: {self.camera_keys},\n"
-            f"  Video Frame Keys: {self.video_frame_keys if self.video else 'N/A'},\n"
-            f"  Transformations: {self.image_transforms},\n"
             f")"
         )

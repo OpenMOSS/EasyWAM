@@ -1,14 +1,14 @@
 import torch
 import numpy as np
 from pathlib import Path
-from typing import List, Literal, Dict, Optional, Any, DefaultDict, Sequence
+from typing import List, Dict, Optional, Any, DefaultDict, Sequence
 from tqdm import tqdm
 from .lerobot.lerobot_dataset import LeRobotDatasetMetadata, MultiLeRobotDataset
 
 import os
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from easywam.utils.logging_config import get_logger
-from .processors.base_processor import BaseProcessor
+from .processors.wam_processor import WAMProcessor
 from .resources import reuse_during_construction, shared_resource
 
 logger = get_logger(__name__)
@@ -44,27 +44,20 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         dataset_dirs: List[str],
 
         shape_meta: Dict[str, Any],
-        action_size: int = 1, 
-        past_action_size: int = 0,
+        action_size: int = 1,
         obs_size: int = 1,
-        past_obs_size: int = 0,
-
-        val_set_proportion: float = 0.05, 
+        val_set_proportion: float = 0.05,
         is_training_set: bool = False,
         seed: int = 42,
-
         global_sample_stride: int = 1,
         image_obs_indices: Optional[Sequence[int]] = None,
     ):
         assert len(dataset_dirs) > 0, "At least one dataset directory is required"
-        assert past_action_size == 0
-        assert past_obs_size == 0
         assert action_size == obs_size - 1, "In this dataset, action_size should be obs_size - 1"
-        
+
         self.dataset_dirs = dataset_dirs
         self.shape_meta = shape_meta
         self.action_size = action_size
-        self.past_action_size = past_action_size
         self.obs_size = obs_size
         self.processor = None
         self.image_obs_indices = resolve_image_obs_indices(obs_size, image_obs_indices)
@@ -93,21 +86,23 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
             key = meta["key"]
             meta["lerobot_key"] = f"observation.images.{key}" if key != "default" else "observation.images"
             delta_timestamps[meta["lerobot_key"]] = [
-                ((index - past_obs_size) * global_sample_stride) / fps
+                (index * global_sample_stride) / fps
                 for index in self.image_obs_indices
             ]
-        
+
         for meta in self.state_meta:
             key = meta["key"]
             meta["lerobot_key"] = f"observation.state.{key}" if key != "default" else "observation.state"
             delta_timestamps[meta["lerobot_key"]] = [
-                (t * global_sample_stride) / fps for t in range(-past_obs_size, -past_obs_size + obs_size)
+                (t * global_sample_stride) / fps for t in range(obs_size)
             ]
-        
+
         for meta in self.action_meta:
             key = meta["key"]
             meta["lerobot_key"] = f"action.{key}" if key != "default" else "action"
-            delta_timestamps[meta["lerobot_key"]] = [(t * global_sample_stride) / fps for t in range(-past_action_size, -past_action_size + action_size)]
+            delta_timestamps[meta["lerobot_key"]] = [
+                (t * global_sample_stride) / fps for t in range(action_size)
+            ]
 
         episodes = {}
         if val_set_proportion < 1e-6:
@@ -130,21 +125,6 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
             delta_timestamps=delta_timestamps,
             image_output_dtype=torch.uint8,
         )
-        
-        episode_data_index = []
-        end_index = 0
-        for dataset in self.multi_dataset._datasets:
-            multi_episode_data_index = {
-                "from": dataset.episode_data_index["from"] + end_index,
-                "to": dataset.episode_data_index["to"] + end_index,
-            }
-            episode_data_index.append(multi_episode_data_index)
-            end_index = multi_episode_data_index["to"][-1]
-
-        self.episode_data_index = {
-            "from": torch.cat([dataset["from"] for dataset in episode_data_index]),
-            "to": torch.cat([dataset["to"] for dataset in episode_data_index]),
-        }
 
     def _get_action(self, meta, lerobot_sample) -> torch.Tensor:
         key, lerobot_key, raw_shape = meta["key"], meta["lerobot_key"], meta["raw_shape"]
@@ -168,12 +148,8 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
             raise ValueError("LeRobot images must be uint8 [T,C,H,W].")
         return image
     
-    def _split_lerobot_sample(self, lerobot_sample) -> Dict[str, Any]:
-        return lerobot_sample
-    
     def _get_episode_data(self, episode_idx):
         lerobot_sample = self.multi_dataset.get_episode_data(episode_idx)
-        lerobot_sample = self._split_lerobot_sample(lerobot_sample)
         state, action = {}, {}
         for meta in self.state_meta:
             s = self._get_state(meta, lerobot_sample)
@@ -184,15 +160,8 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
             action[meta["key"]] = a.float()
         return {"action": action, "state": state}
 
-    def _set_return_images(self, flag: bool):
-        self.return_images = flag
-        self.multi_dataset.set_during_training(flag)
-
     def __len__(self):
         return self.multi_dataset.num_frames
-
-    def _get_additional_data(self, sample, lerobot_sample):
-        return sample
 
     def __getitem__(self, idx):
         if idx >= len(self):
@@ -204,7 +173,6 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         while attempt < MAX_GETITEM_ATTEMPT:
             try:
                 lerobot_sample = self.multi_dataset[sample_idx]
-                lerobot_sample = self._split_lerobot_sample(lerobot_sample)
                 break
             except Exception as err:
                 attempt += 1
@@ -241,8 +209,6 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         sample["state_is_pad"] = lerobot_sample[f"{self.state_meta[0]['lerobot_key']}_is_pad"]
         sample["image_is_pad"] = lerobot_sample[f"{self.image_meta[0]['lerobot_key']}_is_pad"]
 
-        sample = self._get_additional_data(sample, lerobot_sample)
-
         for key in lerobot_sample:
             if key not in sample and "observation" not in key and "action" not in key:
                 sample[key] = lerobot_sample[key]
@@ -252,7 +218,7 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
 
         return sample
 
-    def set_processor(self, processor: BaseProcessor):
+    def set_processor(self, processor: WAMProcessor):
         self.processor = processor
         if self.is_training_set:
             self.processor.train()
@@ -260,7 +226,7 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
             self.processor.eval()
         return self
 
-    def get_dataset_stats(self, preprocessor: BaseProcessor):
+    def get_dataset_stats(self, preprocessor: WAMProcessor):
         state_min = DefaultDict(list)
         state_max = DefaultDict(list)
         state_mean = DefaultDict(list)

@@ -2,7 +2,6 @@ import os
 from pathlib import Path
 from typing import Optional
 import numpy as np
-import traceback
 import torch
 import torchvision.transforms.functional as transforms_F
 
@@ -34,7 +33,6 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         shape_meta,
         num_frames=33,
         video_size=[384, 640],
-        camera_key=None,
         processor=None,
         text_embedding_cache_dir=None,
         text_encoder_id=None,
@@ -82,9 +80,6 @@ class RobotVideoDataset(torch.utils.data.Dataset):
 
         self.num_frames = num_frames
         self.action_video_freq_ratio = action_video_freq_ratio
-
-        self.camera_key = camera_key
-        self.lerobot_dataset._set_return_images(True)
 
         self.video_size = video_size
         self.text_embedding_cache_dir = (
@@ -154,7 +149,6 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                         lambda: save_dataset_stats_to_json(dataset_stats, stats_output),
                     )
 
-            processor.include_gt_action = False
             processor.set_normalizer_from_stats(dataset_stats)
             self.lerobot_dataset.set_processor(processor)
 
@@ -298,13 +292,4 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         return context, context_mask
 
     def __getitem__(self, idx):
-        try:
-            data = self._get(idx)
-        except Exception as e:
-            print(
-                f"Error processing sample idx {idx}: {e}. Returning a random sample instead."
-            )
-            print(traceback.format_exc())
-            random_idx = np.random.randint(len(self))
-            data = self._get(random_idx)
-        return data
+        return self._get(idx)

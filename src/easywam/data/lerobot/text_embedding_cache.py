@@ -75,7 +75,7 @@ def validate_text_embedding_payload(
     if missing:
         raise ValueError(
             f"Text embedding cache is missing fields: {sorted(missing)}. "
-            "Regenerate text embeddings with overwrite=true."
+            "Regenerate text embeddings with +overwrite=true."
         )
     for field, expected, label in (
         ("format_version", TEXT_EMBEDDING_CACHE_VERSION, "format version"),
@@ -87,7 +87,7 @@ def validate_text_embedding_payload(
         if type(actual) is not type(expected) or actual != expected:
             raise ValueError(
                 f"Text embedding cache {label} mismatch: expected {expected}, got {actual}. "
-                "Regenerate text embeddings with overwrite=true."
+                "Regenerate text embeddings with +overwrite=true."
             )
 
     context = payload["context"]
