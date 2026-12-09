@@ -48,11 +48,11 @@ Select a checked-in task named `<benchmark>_easywam_<architecture>_wan22`. LIBER
 
 ```bash
 # Full-parameter MoT training on LIBERO
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_wan22
 
 # LoRA Unified training on LIBERO
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
+NPROC_PER_NODE=4 bash scripts/train.sh \
   task=libero_easywam_unified_wan22_lora
 ```
 

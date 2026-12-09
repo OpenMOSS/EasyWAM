@@ -211,19 +211,19 @@ python scripts/precompute_text_embeds.py task=libero_easywam_mot_cosmos25
 
 ```bash
 # 8 张本机 GPU，DeepSpeed ZeRO-1
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh task=libero_easywam_mot_wan22
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_wan22
 
 # MoT、MoT-Joint 和 MoT-IDM 均有对应的 Cosmos25 task 配置
-bash scripts/train_zero1.sh task=libero_easywam_mot_cosmos25
+ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_cosmos25
 
 # 4 张本机 GPU，DeepSpeed ZeRO-2 LoRA 训练
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh task=libero_easywam_unified_wan22_lora
+NPROC_PER_NODE=4 bash scripts/train.sh task=libero_easywam_unified_wan22_lora
 
 # RoboDojo joint-only LeRobot v3 训练
-bash scripts/train_zero2.sh task=robodojo_easywam_mot_wan22
+bash scripts/train.sh task=robodojo_easywam_mot_wan22
 ```
 
-`scripts/train_zero2_offload.sh` 启用 ZeRO-2 CPU Offload。多机训练还需设置 `NNODES`、`NODE_RANK`、`MASTER_ADDR` 和 `MASTER_PORT`。
+`scripts/train.sh` 默认使用 `ZERO_STAGE=2`，也支持 `ZERO_STAGE=1`、`ZERO_STAGE=2_offload`（ZeRO-2 CPU Offload）、`ZERO_STAGE=3`（ZeRO-3）与 `ZERO_STAGE=3_offload`（ZeRO-3 CPU Offload）。多机训练还需设置 `NNODES`、`NODE_RANK`、`MASTER_ADDR` 和 `MASTER_PORT`。
 
 ### 📊 评测
 

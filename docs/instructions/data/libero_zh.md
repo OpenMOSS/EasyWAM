@@ -46,20 +46,22 @@ torchrun --standalone --nproc_per_node=8 \
 
 当前有效的任务名如下：
 
-| 模型 | Wan 全量 | Wan LoRA | Cosmos 全量 | Cosmos LoRA |
-| --- | --- | --- | --- | --- |
-| EasyWAM-MoT | `libero_easywam_mot_wan22` | `libero_easywam_mot_wan22_lora` | `libero_easywam_mot_cosmos25` | `libero_easywam_mot_cosmos25_lora` |
-| EasyWAM-Unified | `libero_easywam_unified_wan22` | `libero_easywam_unified_wan22_lora` | `libero_easywam_unified_cosmos25` | `libero_easywam_unified_cosmos25_lora` |
-| EasyWAM-Hidden | `libero_easywam_hidden_wan22` | `libero_easywam_hidden_wan22_lora` | `libero_easywam_hidden_cosmos25` | `libero_easywam_hidden_cosmos25_lora` |
+| 模型 | Wan 全量 | Wan LoRA | Cosmos |
+| --- | --- | --- | --- |
+| EasyWAM-MoT | `libero_easywam_mot_wan22` | `libero_easywam_mot_wan22_lora` | `libero_easywam_mot_cosmos25` |
+| EasyWAM-Unified | `libero_easywam_unified_wan22` | `libero_easywam_unified_wan22_lora` | `libero_easywam_unified_cosmos25` |
+| EasyWAM-Hidden | `libero_easywam_hidden_wan22` | `libero_easywam_hidden_wan22_lora` | `libero_easywam_hidden_cosmos25` |
+
+对于没有单独 `_lora` 预设的任务，可通过附加 `+model/component/lora@model.lora=video_dit` 开启视觉 backbone LoRA。
 
 将 task 作为 Hydra override 启动训练：
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh task=libero_easywam_mot_wan22
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_wan22
 
 # Cosmos-Predict2.5 backbone（MoT/Hidden/Unified 通用）
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_cosmos25
 ```
 
-需要 ZeRO-2 或 ZeRO-2 CPU Offload 时，分别使用 `scripts/train_zero2.sh` 或 `scripts/train_zero2_offload.sh`。训练结果保存在 `runs/<task>/<run-id>/`。如果没有配置预先计算的归一化统计，首次训练会在 run 目录生成 `dataset_stats.json`；评测时应使用与 checkpoint 匹配的统计文件。
+需要 ZeRO-2（默认）或 ZeRO-2 CPU Offload 时，在 `scripts/train.sh` 中设置 `ZERO_STAGE=2` 或 `ZERO_STAGE=2_offload`。训练结果保存在 `runs/<task>/<run-id>/`。如果没有配置预先计算的归一化统计，首次训练会在 run 目录生成 `dataset_stats.json`；评测时应使用与 checkpoint 匹配的统计文件。

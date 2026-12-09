@@ -63,11 +63,11 @@ The launcher controls distributed execution, while Hydra controls training behav
 
 ```bash
 # Single node, 8 processes, ZeRO-1
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh task=libero_easywam_mot_wan22
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_wan22
 
 # Two nodes, 8 processes per node, ZeRO-2
 NNODES=2 NODE_RANK=0 MASTER_ADDR=<host> MASTER_PORT=29500 \
-  NPROC_PER_NODE=8 bash scripts/train_zero2.sh task=robotwin_easywam_mot_wan22
+  NPROC_PER_NODE=8 bash scripts/train.sh task=robotwin_easywam_mot_wan22
 ```
 
 Set the second node's `NODE_RANK=1`. All nodes must use the same `NNODES`, address, port, task, and overrides. Launch scripts set an output directory and WandB name from the selected task unless explicitly overridden later on the command line.

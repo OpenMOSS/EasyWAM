@@ -85,10 +85,10 @@ MoT 系列专家需要兼容的 block 拓扑与注意力维度。Hidden 通过�
 
 ## 全参数训练与 LoRA
 
-选择普通模型配置进行全参数训练，或选择带 `_lora` 后缀的配置对视觉 backbone 使用 LoRA。LoRA 配置组合 `configs/model/lora/video_dit.yaml`；默认 rank 和 alpha 为 `128`，dropout 为零，目标模块由 backbone 指定。
+选择普通模型配置进行全参数训练；需要给视觉 backbone 开启 LoRA 时，附加 `+model/component/lora@model.lora=video_dit`（或使用已有的 `_lora` 预设）。LoRA 配置组合 `configs/model/component/lora/video_dit.yaml`；默认 rank 和 alpha 为 `128`，dropout 为零，目标模块由 backbone 指定。
 
 ```bash
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
+NPROC_PER_NODE=4 bash scripts/train.sh \
   task=libero_easywam_mot_wan22 \
   model=easywam_mot_wan22_lora \
   model.lora.r=64 \

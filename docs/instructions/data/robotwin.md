@@ -48,14 +48,14 @@ Select one of the five Wan2.2 task recipes:
 For example:
 
 ```bash
-# Full training (default): clean + random at the original 1:10 ratio
-NPROC_PER_NODE=8 bash scripts/train_zero2.sh \
-  task=robotwin_easywam_mot_wan22 data.mode=full
+# Clean-only training (default)
+NPROC_PER_NODE=8 bash scripts/train.sh \
+  task=robotwin_easywam_mot_wan22
 
-# Clean-only / random-only
-NPROC_PER_NODE=8 bash scripts/train_zero2.sh \
-  task=robotwin_easywam_mot_wan22 data.mode=clean
-NPROC_PER_NODE=8 bash scripts/train_zero2.sh \
+# Full (clean + random at 1:10 ratio) / random-only
+NPROC_PER_NODE=8 bash scripts/train.sh \
+  task=robotwin_easywam_mot_wan22 data.mode=full
+NPROC_PER_NODE=8 bash scripts/train.sh \
   task=robotwin_easywam_mot_wan22 data.mode=random
 ```
 

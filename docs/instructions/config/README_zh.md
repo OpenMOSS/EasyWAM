@@ -69,7 +69,7 @@ python scripts/train.py --cfg job task=libero_easywam_mot_wan22
 Hydra 使用点分键覆盖配置。命令行中靠后的值优先于 `train.yaml` 和 task 组合得到的值：
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_wan22 \
   batch_size=12 \
   learning_rate=5e-5 \

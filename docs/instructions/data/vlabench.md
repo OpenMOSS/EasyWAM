@@ -40,7 +40,7 @@ python scripts/precompute_text_embeds.py task=vlabench_easywam_mot_wan22
 Five Wan2.2 recipes share this cache: `mot`, `hidden`, `unified`, `mot_joint`, and `mot_idm`, named `vlabench_easywam_<architecture>_wan22` in `configs/task/`. Use the same precision for caching and training.
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=vlabench_easywam_mot_wan22
 ```
 

@@ -2,7 +2,7 @@
 
 [中文](libero_pro_zh.md) | [Benchmark index](README.md) | [LIBERO data guide](../data/libero.md) | [Back to project README](../../../README.md)
 
-LIBERO-Pro evaluates checkpoints trained on standard LIBERO under five perturbations: Object, Position, Semantic, Task, and Environment. The default official protocol covers four base suites, 20 suite/perturbation cells, 200 tasks, and 50 trials per task, for 10,000 episodes total.
+LIBERO-Pro evaluates checkpoints trained on standard LIBERO under four perturbations: Object, Position, Semantic, and Task. The default official protocol covers four base suites, 16 suite/perturbation cells, 160 tasks, and 50 trials per task, for 8,000 episodes total.
 
 ## Installation
 

@@ -66,16 +66,17 @@ Task 决定数据集和缓存位置。数据集、编码器设置与 `context_le
 
 ```bash
 # 全参数 MoT 训练
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_flux2_klein_4b
 
 # Hidden 视觉 backbone LoRA 训练
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
+NPROC_PER_NODE=4 bash scripts/train.sh \
   task=libero_easywam_mot_flux2_klein_4b \
-  model=easywam_hidden_flux2_klein_4b_lora
+  model=easywam_hidden_flux2_klein_4b \
+  +model/component/lora@model.lora=video_dit
 ```
 
-模型命名为 `easywam_<architecture>_flux2_klein_4b`，架构可选 `unified`、`mot`、`mot_joint`、`mot_idm` 或 `hidden`；LoRA 使用 `_lora` 后缀。模型配置默认设置 `lambda_video=0.5`、`lambda_action=1.0`。
+模型命名为 `easywam_<architecture>_flux2_klein_4b`，架构可选 `unified`、`mot`、`mot_joint`、`mot_idm` 或 `hidden`；需要 LoRA 时附加 `+model/component/lora@model.lora=video_dit`。模型配置默认设置 `lambda_video=0.5`、`lambda_action=1.0`。
 
 ### 预测目标与条件
 
@@ -98,7 +99,8 @@ NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
 ```bash
 python experiments/libero/run_libero_manager.py \
   task=libero_easywam_mot_flux2_klein_4b \
-  model=easywam_hidden_flux2_klein_4b_lora \
+  model=easywam_hidden_flux2_klein_4b \
+  +model/component/lora@model.lora=video_dit \
   ckpt=<path/to/checkpoint.pt> \
   EVALUATION.dataset_stats_path=<path/to/dataset_stats.json>
 ```
@@ -117,10 +119,10 @@ import torch
 from hydra import compose, initialize_config_dir
 from torch.utils.data import DataLoader
 
-from easywam.model.backbone.flux2 import Flux2Core
-from easywam.runtime import build_datasets
-from easywam.utils import misc
-from easywam.utils.config_resolvers import register_default_resolvers
+from model.backbone.flux2 import Flux2Core
+from runtime import build_datasets
+from utils import misc
+from utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
 with initialize_config_dir(config_dir=str(Path("configs").resolve()), version_base="1.3"):

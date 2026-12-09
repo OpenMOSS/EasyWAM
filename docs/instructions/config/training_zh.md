@@ -63,11 +63,11 @@ Launcher 控制分布式执行，Hydra 配置控制训练行为：
 
 ```bash
 # 单机 8 进程，ZeRO-1
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh task=libero_easywam_mot_wan22
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_wan22
 
 # 双机，每台 8 进程，ZeRO-2
 NNODES=2 NODE_RANK=0 MASTER_ADDR=<host> MASTER_PORT=29500 \
-  NPROC_PER_NODE=8 bash scripts/train_zero2.sh task=robotwin_easywam_mot_wan22
+  NPROC_PER_NODE=8 bash scripts/train.sh task=robotwin_easywam_mot_wan22
 ```
 
 第二个节点应设置 `NODE_RANK=1`。所有节点必须使用相同的 `NNODES`、地址、端口、task 和 override。除非在命令行后续再次覆盖，训练脚本会根据选中的 task 设置输出目录和 WandB 名称。

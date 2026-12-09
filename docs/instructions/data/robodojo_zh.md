@@ -34,10 +34,10 @@ data/robodojo-lerobot-v3.0/
 python scripts/precompute_text_embeds.py task=robodojo_easywam_mot_wan22
 ```
 
-五种 Wan2.2 配置为 `mot`、`hidden`、`unified`、`mot_joint`、`mot_idm`，命名为 `robodojo_easywam_<architecture>_wan22`。训练参数与 RoboTwin 配置相同。将 task 作为 Hydra override 启动训练：
+五种 Wan2.2 配置为 `mot`、`hidden`、`unified`、`mot_joint`、`mot_idm`，命名为 `robodojo_easywam_<architecture>_wan22`（`batch_size=16`、`max_steps=30000`、`save_every=3000`）。将 task 作为 Hydra override 启动训练：
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=robodojo_easywam_mot_wan22
 ```
 

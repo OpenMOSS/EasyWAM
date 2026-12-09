@@ -40,7 +40,7 @@ python scripts/precompute_text_embeds.py task=vlabench_easywam_mot_wan22
 五种 Wan2.2 配方共享文本缓存，分别为 `mot`、`hidden`、`unified`、`mot_joint`、`mot_idm`，命名为 `vlabench_easywam_<architecture>_wan22`，均可在 `configs/task/` 下找到。缓存精度须与训练一致。
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=vlabench_easywam_mot_wan22
 ```
 

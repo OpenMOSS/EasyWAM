@@ -9,7 +9,7 @@ EasyWAM exposes independent controls for input throughput, model memory, attenti
 | Setting | Default | Effect and tradeoff |
 | --- | ---: | --- |
 | `num_workers` | `8` | More workers can hide decoding/transform latency, but consume CPU and host memory. Set `0` for in-process loading and debugging. |
-| `dataloader_prefetch_factor` | `16` | Batches queued per worker. Larger values smooth I/O stalls at higher host-memory cost. Used only when workers are enabled. |
+| `dataloader_prefetch_factor` | `2` | Batches queued per worker. Larger values smooth I/O stalls at higher host-memory cost. Used only when workers are enabled. |
 | `dataloader_persistent_workers` | `true` | Keeps workers alive between DataLoader iterations, avoiding process startup cost. Used only when workers are enabled. |
 | `dataloader_pin_memory` | `true` | Uses page-locked host tensors to improve CUDA transfer throughput, at higher pinned-memory usage. |
 | `dataloader_worker_threads` | `1` | Sets PyTorch CPU threads inside each worker and prevents worker-level oversubscription. |
@@ -23,9 +23,11 @@ Increase `num_workers` until accelerator utilization stops improving, then tune 
 | `mixed_precision=bf16` | Default GPU training mode; reduces activation and tensor bandwidth requirements without FP16 loss scaling. Requires BF16-capable hardware. |
 | `model.backbone.use_gradient_checkpointing=true` | Recomputes transformer activations during backward to save memory; expect slower training. It applies to video and configured action experts. |
 | `_lora` task recipes | Reduce trainable parameters and optimizer state. Activation memory still depends on batch and sequence shape. |
-| `scripts/train_zero1.sh` | Partitions optimizer state with DeepSpeed ZeRO-1. |
-| `scripts/train_zero2.sh` | Also partitions gradients with ZeRO-2, usually saving more device memory. |
-| `scripts/train_zero2_offload.sh` | Moves ZeRO-2 optimizer state to CPU; use when device memory is the limiting factor and accept PCIe/CPU overhead. |
+| `ZERO_STAGE=1 bash scripts/train.sh` | Partitions optimizer state with DeepSpeed ZeRO-1. |
+| `ZERO_STAGE=2 bash scripts/train.sh` (default) | Also partitions gradients with ZeRO-2, usually saving more device memory. |
+| `ZERO_STAGE=2_offload bash scripts/train.sh` | Moves ZeRO-2 optimizer state to CPU; use when device memory is the limiting factor and accept PCIe/CPU overhead. |
+| `ZERO_STAGE=3 bash scripts/train.sh` | Also partitions model parameters across GPUs with ZeRO-3 for the lowest GPU memory footprint without CPU offload. |
+| `ZERO_STAGE=3_offload bash scripts/train.sh` | Combines ZeRO-3 parameter partitioning with CPU offload for optimizer states and parameters. |
 | `gradient_accumulation_steps` | Raises effective batch size without increasing one micro-batch, but adds forward/backward work per optimizer step. |
 
 First reduce `batch_size` if a run is out of memory. Then enable gradient checkpointing, select ZeRO-2, use LoRA where scientifically appropriate, or use CPU offload as the final memory-oriented option.
@@ -77,7 +79,7 @@ These are starting points, not universal benchmark settings.
 ### Throughput-oriented
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_wan22 \
   mixed_precision=bf16 \
   model.backbone.attention_backend=auto \
@@ -90,7 +92,7 @@ Use the largest stable per-process batch, then tune DataLoader workers and prefe
 ### Memory-oriented
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero2_offload.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=2_offload bash scripts/train.sh \
   task=libero_easywam_mot_wan22_lora \
   batch_size=1 \
   gradient_accumulation_steps=8 \

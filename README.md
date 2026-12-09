@@ -211,19 +211,19 @@ The launchers accept Hydra overrides directly. Set the number of local processes
 
 ```bash
 # DeepSpeed ZeRO-1 on 8 local GPUs
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh task=libero_easywam_mot_wan22
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_wan22
 
 # MoT, MoT-Joint, and MoT-IDM each have a corresponding Cosmos25 task config
-bash scripts/train_zero1.sh task=libero_easywam_mot_cosmos25
+ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_cosmos25
 
 # DeepSpeed ZeRO-2 LoRA training on 4 local GPUs
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh task=libero_easywam_unified_wan22_lora
+NPROC_PER_NODE=4 bash scripts/train.sh task=libero_easywam_unified_wan22_lora
 
 # RoboDojo joint-only LeRobot v3 training
-bash scripts/train_zero2.sh task=robodojo_easywam_mot_wan22
+bash scripts/train.sh task=robodojo_easywam_mot_wan22
 ```
 
-`scripts/train_zero2_offload.sh` enables ZeRO-2 CPU offload. Multi-node runs additionally use `NNODES`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT`.
+`scripts/train.sh` defaults to `ZERO_STAGE=2` and also supports `ZERO_STAGE=1`, `ZERO_STAGE=2_offload` (ZeRO-2 CPU offload), `ZERO_STAGE=3` (ZeRO-3), and `ZERO_STAGE=3_offload` (ZeRO-3 CPU offload). Multi-node runs additionally use `NNODES`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT`.
 
 ### 📊 Evaluate
 

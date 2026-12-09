@@ -85,10 +85,10 @@ MoT-family experts need compatible block topology and attention dimensions. Hidd
 
 ## Full training and LoRA
 
-Select a full model recipe for full training, or its `_lora` counterpart for visual-backbone LoRA. LoRA configurations compose `configs/model/lora/video_dit.yaml`; the default rank and alpha are `128`, with zero dropout and backbone-specific target modules.
+Select a base model recipe for full training, and add `+model/component/lora@model.lora=video_dit` (or select an existing `_lora` preset) for visual-backbone LoRA. LoRA configurations compose `configs/model/component/lora/video_dit.yaml`; the default rank and alpha are `128`, with zero dropout and backbone-specific target modules.
 
 ```bash
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
+NPROC_PER_NODE=4 bash scripts/train.sh \
   task=libero_easywam_mot_wan22 \
   model=easywam_mot_wan22_lora \
   model.lora.r=64 \

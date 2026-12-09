@@ -69,7 +69,7 @@ python scripts/train.py --cfg job task=libero_easywam_mot_wan22
 Hydra overrides use dotted keys. Later command-line values take precedence over values composed from `train.yaml` and the task:
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_wan22 \
   batch_size=12 \
   learning_rate=5e-5 \

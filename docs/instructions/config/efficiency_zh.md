@@ -9,7 +9,7 @@ EasyWAM 分别提供输入吞吐、模型显存、Attention kernel 和闭环评�
 | 设置 | 默认值 | 效果与权衡 |
 | --- | ---: | --- |
 | `num_workers` | `8` | 增加 worker 可以隐藏解码和 transform 延迟，但会消耗 CPU 与主机内存。设为 `0` 可用于进程内加载和调试。 |
-| `dataloader_prefetch_factor` | `16` | 每个 worker 预取的 batch 数。增大可缓解 I/O 抖动，但会消耗更多主机内存；仅在启用 worker 时生效。 |
+| `dataloader_prefetch_factor` | `2` | 每个 worker 预取的 batch 数。增大可缓解 I/O 抖动，但会消耗更多主机内存；仅在启用 worker 时生效。 |
 | `dataloader_persistent_workers` | `true` | 在 DataLoader 迭代间保留 worker，避免重复创建进程；仅在启用 worker 时生效。 |
 | `dataloader_pin_memory` | `true` | 使用锁页内存改善 CUDA 传输吞吐，同时增加 pinned memory 占用。 |
 | `dataloader_worker_threads` | `1` | 设置每个 worker 内的 PyTorch CPU 线程数，避免 worker 层面的线程过量。 |
@@ -23,9 +23,11 @@ EasyWAM 分别提供输入吞吐、模型显存、Attention kernel 和闭环评�
 | `mixed_precision=bf16` | 默认 GPU 训练模式，降低 activation 占用和张量带宽需求，且不需要 FP16 loss scaling；硬件必须支持 BF16。 |
 | `model.backbone.use_gradient_checkpointing=true` | 反向传播时重算 Transformer activation 以节省显存，训练速度会下降；同时作用于 video 和已配置的 action expert。 |
 | `_lora` task recipe | 减少可训练参数和优化器状态；activation 显存仍取决于 batch 和序列形状。 |
-| `scripts/train_zero1.sh` | 使用 DeepSpeed ZeRO-1 切分优化器状态。 |
-| `scripts/train_zero2.sh` | 使用 ZeRO-2 进一步切分梯度，通常节省更多设备显存。 |
-| `scripts/train_zero2_offload.sh` | 将 ZeRO-2 优化器状态卸载到 CPU；适合设备显存受限场景，但有 PCIe/CPU 开销。 |
+| `ZERO_STAGE=1 bash scripts/train.sh` | 使用 DeepSpeed ZeRO-1 切分优化器状态。 |
+| `ZERO_STAGE=2 bash scripts/train.sh`（默认） | 使用 ZeRO-2 进一步切分梯度，通常节省更多设备显存。 |
+| `ZERO_STAGE=2_offload bash scripts/train.sh` | 将 ZeRO-2 优化器状态卸载到 CPU；适合设备显存受限场景，但有 PCIe/CPU 开销。 |
+| `ZERO_STAGE=3 bash scripts/train.sh` | 使用 ZeRO-3 进一步在多卡间切分模型参数，在不使用 CPU Offload 时显存占用最低。 |
+| `ZERO_STAGE=3_offload bash scripts/train.sh` | 在 ZeRO-3 参数切分的基础上同时将优化器状态和参数卸载到 CPU。 |
 | `gradient_accumulation_steps` | 不增加单个 micro-batch 的情况下提高有效 batch，但每个优化器 step 需要更多前向和反向计算。 |
 
 OOM 时应先减小 `batch_size`，然后依次考虑 gradient checkpointing、ZeRO-2、在实验目标允许时使用 LoRA，最后再使用以显存为优先的 CPU Offload。
@@ -77,7 +79,7 @@ VAE micro-batching 会同时应用于训练和评测的模型构造，但不会�
 ### 吞吐优先
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_wan22 \
   mixed_precision=bf16 \
   model.backbone.attention_backend=auto \
@@ -90,7 +92,7 @@ NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
 ### 显存优先
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero2_offload.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=2_offload bash scripts/train.sh \
   task=libero_easywam_mot_wan22_lora \
   batch_size=1 \
   gradient_accumulation_steps=8 \

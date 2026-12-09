@@ -46,16 +46,17 @@ The selected task determines the dataset directories and cache destination. The 
 
 ## Train
 
-Select a checked-in LIBERO task named `libero_easywam_<architecture>_cosmos25`; append `_lora` for LoRA. For example:
+Select a checked-in LIBERO task named `libero_easywam_<architecture>_cosmos25`, and add `+model/component/lora@model.lora=video_dit` to enable visual-backbone LoRA. For example:
 
 ```bash
 # Full-parameter MoT-Joint training on LIBERO
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_joint_cosmos25
 
 # LoRA Hidden training on LIBERO
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
-  task=libero_easywam_hidden_cosmos25_lora
+NPROC_PER_NODE=4 bash scripts/train.sh \
+  task=libero_easywam_hidden_cosmos25 \
+  +model/component/lora@model.lora=video_dit
 ```
 
 Available architecture segments are `unified`, `mot`, `mot_joint`, `mot_idm`, and `hidden`. Training outputs are written to `output_dir`, which defaults to `runs/train/<date>_<time>/`.

@@ -46,19 +46,21 @@ torchrun --standalone --nproc_per_node=8 \
 
 Select one of the current task names:
 
-| Model | Wan full | Wan LoRA | Cosmos full | Cosmos LoRA |
-| --- | --- | --- | --- | --- |
-| EasyWAM-MoT | `libero_easywam_mot_wan22` | `libero_easywam_mot_wan22_lora` | `libero_easywam_mot_cosmos25` | `libero_easywam_mot_cosmos25_lora` |
-| EasyWAM-Unified | `libero_easywam_unified_wan22` | `libero_easywam_unified_wan22_lora` | `libero_easywam_unified_cosmos25` | `libero_easywam_unified_cosmos25_lora` |
-| EasyWAM-Hidden | `libero_easywam_hidden_wan22` | `libero_easywam_hidden_wan22_lora` | `libero_easywam_hidden_cosmos25` | `libero_easywam_hidden_cosmos25_lora` |
+| Model | Wan full | Wan LoRA | Cosmos |
+| --- | --- | --- | --- |
+| EasyWAM-MoT | `libero_easywam_mot_wan22` | `libero_easywam_mot_wan22_lora` | `libero_easywam_mot_cosmos25` |
+| EasyWAM-Unified | `libero_easywam_unified_wan22` | `libero_easywam_unified_wan22_lora` | `libero_easywam_unified_cosmos25` |
+| EasyWAM-Hidden | `libero_easywam_hidden_wan22` | `libero_easywam_hidden_wan22_lora` | `libero_easywam_hidden_cosmos25` |
+
+Add `+model/component/lora@model.lora=video_dit` to enable visual-backbone LoRA on any task without a dedicated `_lora` preset.
 
 Launch training by passing the task as a Hydra override:
 
 ```bash
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh task=libero_easywam_mot_wan22
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh task=libero_easywam_mot_wan22
 
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_cosmos25
 ```
 
-Use `scripts/train_zero2.sh` or `scripts/train_zero2_offload.sh` for ZeRO-2 or ZeRO-2 CPU offload. The run is written to `runs/<task>/<run-id>/`. If no pretrained normalization statistics are configured, the first run computes and saves `dataset_stats.json` in the run directory; use the matching file for evaluation.
+Set `ZERO_STAGE=2` (default) or `ZERO_STAGE=2_offload` with `scripts/train.sh` for ZeRO-2 or ZeRO-2 CPU offload. The run is written to `runs/<task>/<run-id>/`. If no pretrained normalization statistics are configured, the first run computes and saves `dataset_stats.json` in the run directory; use the matching file for evaluation.

@@ -48,14 +48,14 @@ python scripts/precompute_text_embeds.py task=robotwin_easywam_mot_wan22
 例如：
 
 ```bash
-# 全量训练（默认）：同时加载 clean 和 random，保持原始 1:10 比例
-NPROC_PER_NODE=8 bash scripts/train_zero2.sh \
-  task=robotwin_easywam_mot_wan22 data.mode=full
+# 仅 clean 训练（默认）
+NPROC_PER_NODE=8 bash scripts/train.sh \
+  task=robotwin_easywam_mot_wan22
 
-# 仅 clean / 仅 random
-NPROC_PER_NODE=8 bash scripts/train_zero2.sh \
-  task=robotwin_easywam_mot_wan22 data.mode=clean
-NPROC_PER_NODE=8 bash scripts/train_zero2.sh \
+# 全量（clean + random，保持原始 1:10 比例）/ 仅 random
+NPROC_PER_NODE=8 bash scripts/train.sh \
+  task=robotwin_easywam_mot_wan22 data.mode=full
+NPROC_PER_NODE=8 bash scripts/train.sh \
   task=robotwin_easywam_mot_wan22 data.mode=random
 ```
 

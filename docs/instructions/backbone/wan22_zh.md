@@ -48,11 +48,11 @@ Task 决定数据集目录和缓存位置。数据集与 `context_len` 相同时
 
 ```bash
 # LIBERO 上的全参数 MoT 训练
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_wan22
 
 # LIBERO 上的 LoRA Unified 训练
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
+NPROC_PER_NODE=4 bash scripts/train.sh \
   task=libero_easywam_unified_wan22_lora
 ```
 

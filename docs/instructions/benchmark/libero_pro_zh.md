@@ -2,7 +2,7 @@
 
 [English](libero_pro.md) | [Benchmark 索引](README_zh.md) | [LIBERO 数据指南](../data/libero_zh.md) | [返回项目 README](../../../README_zh.md)
 
-LIBERO-Pro 使用在标准 LIBERO suite 上训练得到的 checkpoint，评测 Object、Position、Semantic、Task 和 Environment 五类泛化扰动。默认协议覆盖四个 suite、16 个 suite/扰动组合、200 个任务，每个任务执行 50 次，共 10,000 个 episode。
+LIBERO-Pro 使用在标准 LIBERO suite 上训练得到的 checkpoint，评测 Object、Position、Semantic 和 Task 四类泛化扰动。默认协议覆盖四个 suite、16 个 suite/扰动组合、160 个任务，每个任务执行 50 次，共 8,000 个 episode。
 
 ## 安装
 

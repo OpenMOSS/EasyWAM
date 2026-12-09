@@ -66,16 +66,17 @@ Select the dataset task and model configuration:
 
 ```bash
 # Full-parameter MoT training
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_flux2_klein_4b
 
 # Hidden with visual-backbone LoRA
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
+NPROC_PER_NODE=4 bash scripts/train.sh \
   task=libero_easywam_mot_flux2_klein_4b \
-  model=easywam_hidden_flux2_klein_4b_lora
+  model=easywam_hidden_flux2_klein_4b \
+  +model/component/lora@model.lora=video_dit
 ```
 
-Model names follow `easywam_<architecture>_flux2_klein_4b`, with `unified`, `mot`, `mot_joint`, `mot_idm`, or `hidden` as the architecture; append `_lora` for LoRA. Model recipes default to `lambda_video=0.5` and `lambda_action=1.0`.
+Model names follow `easywam_<architecture>_flux2_klein_4b`, with `unified`, `mot`, `mot_joint`, `mot_idm`, or `hidden` as the architecture; add `+model/component/lora@model.lora=video_dit` for LoRA. Model recipes default to `lambda_video=0.5` and `lambda_action=1.0`.
 
 ### Prediction and conditioning
 
@@ -98,7 +99,8 @@ Use the same task and model selection as training, together with the matching da
 ```bash
 python experiments/libero/run_libero_manager.py \
   task=libero_easywam_mot_flux2_klein_4b \
-  model=easywam_hidden_flux2_klein_4b_lora \
+  model=easywam_hidden_flux2_klein_4b \
+  +model/component/lora@model.lora=video_dit \
   ckpt=<path/to/checkpoint.pt> \
   EVALUATION.dataset_stats_path=<path/to/dataset_stats.json>
 ```
@@ -117,10 +119,10 @@ import torch
 from hydra import compose, initialize_config_dir
 from torch.utils.data import DataLoader
 
-from easywam.model.backbone.flux2 import Flux2Core
-from easywam.runtime import build_datasets
-from easywam.utils import misc
-from easywam.utils.config_resolvers import register_default_resolvers
+from model.backbone.flux2 import Flux2Core
+from runtime import build_datasets
+from utils import misc
+from utils.config_resolvers import register_default_resolvers
 
 register_default_resolvers()
 with initialize_config_dir(config_dir=str(Path("configs").resolve()), version_base="1.3"):

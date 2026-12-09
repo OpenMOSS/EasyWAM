@@ -46,16 +46,17 @@ Task 决定数据集目录和缓存位置。数据集与 `context_len` 相同时
 
 ## 训练
 
-选择已有的 `libero_easywam_<architecture>_cosmos25` task；LoRA 使用 `_lora` 后缀。例如：
+选择已有的 `libero_easywam_<architecture>_cosmos25` task；需要开启视觉 backbone LoRA 时，附加 `+model/component/lora@model.lora=video_dit`。例如：
 
 ```bash
 # LIBERO 上的全参数 MoT-Joint 训练
-NPROC_PER_NODE=8 bash scripts/train_zero1.sh \
+NPROC_PER_NODE=8 ZERO_STAGE=1 bash scripts/train.sh \
   task=libero_easywam_mot_joint_cosmos25
 
 # LIBERO 上的 LoRA Hidden 训练
-NPROC_PER_NODE=4 bash scripts/train_zero2.sh \
-  task=libero_easywam_hidden_cosmos25_lora
+NPROC_PER_NODE=4 bash scripts/train.sh \
+  task=libero_easywam_hidden_cosmos25 \
+  +model/component/lora@model.lora=video_dit
 ```
 
 架构名称为 `unified`、`mot`、`mot_joint`、`mot_idm` 和 `hidden`。训练结果写入 `output_dir`，默认路径为 `runs/train/<date>_<time>/`。
