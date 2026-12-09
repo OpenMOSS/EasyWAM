@@ -1,0 +1,3 @@
+train_shift: 5.0
+infer_shift: 5.0
+num_train_timesteps: 1000

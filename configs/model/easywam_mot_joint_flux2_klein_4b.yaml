@@ -1,5 +1,18 @@
 defaults:
-  - easywam_mot_flux2_klein_4b
+  - backbone: flux2_klein_4b
+  - component/action_dit@action_dit_config: staged
+  - component/scheduler@action_scheduler: action_flow
   - _self_
 
 _target_: easywam.runtime.create_easywam_mot_joint
+state_dim: ${data.train.processor.proprio_output_dim}
+state_position: sequence
+projector_hidden_dim: 64
+action_dit_pretrained_path: ${model.backbone.action_dit_pretrained_path}
+skip_dit_load_from_pretrain: false
+
+video_scheduler: ${model.backbone.video_scheduler}
+
+loss:
+  lambda_video: 0.5
+  lambda_action: 1.0

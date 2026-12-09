@@ -8,8 +8,8 @@ ckpt: null
 model:
   backbone:
     load_text_encoder: true
+    action_dit_pretrained_path: null
   skip_dit_load_from_pretrain: true
-  action_dit_pretrained_path: null
 
 EVALUATION:
   vlabench_root: ./third_party/VLABench

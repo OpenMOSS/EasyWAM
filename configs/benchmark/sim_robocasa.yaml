@@ -12,8 +12,8 @@ seed: 7
 model:
   backbone:
     load_text_encoder: true
+    action_dit_pretrained_path: null
   skip_dit_load_from_pretrain: true
-  action_dit_pretrained_path: null
 
 EVALUATION:
   robocasa_root: ./third_party/robocasa

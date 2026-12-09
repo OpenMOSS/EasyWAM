@@ -1,6 +1,5 @@
 import logging
 import os
-import inspect
 from pathlib import Path
 
 import torch
@@ -44,7 +43,6 @@ def _resolve_skip_dit_load_from_pretrain(
 def _create_easywam_mot(
     model_cls,
     backbone=None,
-    attention_backend: str = "sdpa",
     state_dim: int | None = None,
     state_position: str = "context",
     projector_hidden_dim: int = 64,
@@ -139,9 +137,7 @@ def create_easywam_unified(
     action_dim: int | None = None,
     state_dim: int | None = None,
     state_position: str = "context",
-    attention_backend: str = "sdpa",
     projector_hidden_dim: int = 64,
-    action_dit_pretrained_path: str | None = None,
     skip_dit_load_from_pretrain: bool = False,
     video_scheduler=None,
     loss=None,
@@ -195,7 +191,6 @@ def create_easywam_hidden(
     action_dim: int | None = None,
     state_dim: int | None = None,
     state_position: str = "context",
-    attention_backend: str = "sdpa",
     projector_hidden_dim: int = 64,
     video_hidden_layer: int = 17,
     detach_video_hidden: bool = True,

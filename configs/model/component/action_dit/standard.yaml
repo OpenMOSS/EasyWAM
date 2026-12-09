@@ -1,0 +1,12 @@
+action_dim: ${data.train.processor.action_output_dim}
+projector_hidden_dim: 64
+hidden_dim: 1024
+ffn_dim: 4096
+num_heads: ${model.backbone.num_heads}
+attn_head_dim: ${model.backbone.attn_head_dim}
+num_layers: ${model.backbone.num_layers}
+text_dim: ${model.backbone.text_dim}
+freq_dim: ${model.backbone.freq_dim}
+eps: 1.0e-06
+attention_backend: ${model.backbone.attention_backend}
+use_gradient_checkpointing: ${model.backbone.use_gradient_checkpointing}
